@@ -8198,8 +8198,12 @@ WebGL не поддерживается вашим браузером|WebGL isn'
 
         syncResetAndDotsUI();
     })();
-    // ===================== ОФЛАЙН-РЕЖИМ (УМНЫЕ 2 ШАГА + АВТООТКРЫТИЕ В БРАУЗЕРЕ И PWA) =====================
+   // ===================== ОФЛАЙН-РЕЖИМ (ФИКС ТУТОРИАЛА + ПОНЯТНАЯ УСТАНОВКА НА iOS / ANDROID) =====================
     (function () {
+        // Восстанавливаем обработчик крестика отмены кисти, если он потерялся при вставке
+        const cancelDbBtn = document.getElementById('btn-cancel-db');
+        if (cancelDbBtn && !cancelDbBtn.onclick) cancelDbBtn.onclick = () => closeDodgeBurn(false);
+
         const tr = s => (typeof T === 'function' ? T(s) : s);
         const SHELL_CACHE = 'pe-shell-v1';
         const AI_CACHE = 'pe-ai-v1';
@@ -8216,14 +8220,44 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             { url: 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx', mb: 27.5 }
         ];
 
+        const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+        const isInTelegram = () => Boolean(tg && tg.initData);
+        const isIos = () => /iPhone|iPad|iPod/i.test(navigator.userAgent);
+        const isMobile = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+        const isAiReady = () => localStorage.getItem('pe_ai_offline_ready') === '1';
+
+        // Определяем встроенный браузер мессенджера (где скрыта кнопка «На экран Домой»)
+        const isInAppWebView = () => {
+            if (isInTelegram() || isStandalone()) return false;
+            const ua = navigator.userAgent || '';
+            if (typeof window.TelegramWebviewProxy !== 'undefined') return true;
+            if (/Telegram|Instagram|FBAN|FBAV|Line\/|wv\)/i.test(ua)) return true;
+            return false;
+        };
+
+        // На iOS при установке с параметрами убираем manifest, чтобы ярлык сохранил точный URL с токеном подписки
+        if (isIos() && (window.__fromInstallLink || offlinePassToken)) {
+            const mf = document.querySelector('link[rel="manifest"]');
+            if (mf) mf.remove();
+        }
+
+        function drawAppIcon(size) {
+            const ic = document.createElement('canvas');
+            ic.width = ic.height = size;
+            const x = ic.getContext('2d'), s = size / 180;
+            x.fillStyle = '#121212'; x.fillRect(0, 0, size, size);
+            x.strokeStyle = '#fff'; x.lineWidth = 12 * s;
+            x.beginPath(); x.arc(90 * s, 90 * s, 48 * s, 0, Math.PI * 2); x.stroke();
+            x.fillStyle = '#fff'; x.beginPath(); x.arc(90 * s, 90 * s, 20 * s, 0, Math.PI * 2); x.fill();
+            x.fillStyle = '#30d158'; x.beginPath(); x.arc(132 * s, 48 * s, 9 * s, 0, Math.PI * 2); x.fill();
+            return ic;
+        }
+
         try {
-            const ic = document.createElement('canvas'); ic.width = ic.height = 180;
-            const x = ic.getContext('2d');
-            x.fillStyle = '#121212'; x.fillRect(0, 0, 180, 180);
-            x.strokeStyle = '#fff'; x.lineWidth = 12; x.beginPath(); x.arc(90, 90, 48, 0, Math.PI * 2); x.stroke();
-            x.fillStyle = '#fff'; x.beginPath(); x.arc(90, 90, 20, 0, Math.PI * 2); x.fill();
-            x.fillStyle = '#30d158'; x.beginPath(); x.arc(132, 48, 9, 0, Math.PI * 2); x.fill();
-            const lnk = document.createElement('link'); lnk.rel = 'apple-touch-icon'; lnk.href = ic.toDataURL('image/png');
+            const ic = drawAppIcon(180);
+            const lnk = document.createElement('link');
+            lnk.rel = 'apple-touch-icon';
+            lnk.href = ic.toDataURL('image/png');
             document.head.appendChild(lnk);
             ic.width = ic.height = 1;
         } catch (_) {}
@@ -8236,7 +8270,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             #nav-offline-dot.busy { display: block; background: #4dd0e1; animation: offPulse 1s ease-in-out infinite; }
             #nav-offline-dot.warn { display: block; background: #ff9f0a; }
             @keyframes offPulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.35); opacity: .55; } }
-            #offline-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 460; background: #1c1c1e; border-radius: 18px 18px 0 0; box-shadow: 0 -8px 30px rgba(0,0,0,.65); padding: 0 20px calc(22px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; max-height: 82vh; overflow-y: auto; transform: translateY(105%); visibility: hidden; transition: transform .25s ease, visibility 0s .25s; }
+            #offline-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 460; background: #1c1c1e; border-radius: 18px 18px 0 0; box-shadow: 0 -8px 30px rgba(0,0,0,.65); padding: 0 20px calc(22px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; max-height: 85vh; overflow-y: auto; transform: translateY(105%); visibility: hidden; transition: transform .25s ease, visibility 0s .25s; }
             #offline-sheet.open { transform: none; visibility: visible; transition: transform .25s ease; }
             .off-head { position: sticky; top: 0; height: 38px; display: flex; justify-content: center; align-items: center; background: #1c1c1e; margin: 0 -20px; z-index: 2; }
             .off-head i { width: 38px; height: 4px; border-radius: 2px; background: #555; }
@@ -8246,39 +8280,89 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             .off-card.primary { border-color: #636366; background: #29292d; }
             .off-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; color: #fff; font-weight: 600; }
             .off-sub { font-size: 12px; line-height: 1.45; color: #9a9aa0; margin-top: 5px; }
+            .off-warn { background: rgba(255,159,10,.14); border: 1px solid rgba(255,159,10,.4); color: #ffd699; border-radius: 10px; padding: 9px 11px; font-size: 12px; line-height: 1.45; margin-top: 9px; display: none; }
             .off-pill { font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 10px; background: #333; color: #bbb; white-space: nowrap; }
             .off-pill.ok { background: rgba(48,209,88,.18); color: #30d158; }
             .off-pill.step { background: rgba(255,255,255,.14); color: #fff; }
             .off-bar { height: 6px; background: #3a3a3c; border-radius: 3px; overflow: hidden; margin-top: 10px; display: none; }
             .off-bar.on { display: block; }
             .off-bar > i { display: block; height: 100%; width: 0%; background: #fff; transition: width .15s linear; }
-            .off-btn { width: 100%; margin-top: 11px; border: none; border-radius: 11px; padding: 12px 14px; font-size: 13px; font-weight: 700; cursor: pointer; background: #fff; color: #000; }
-            .off-btn.sec { background: #323236; color: #eee; font-weight: 600; }
+            .off-btn { width: 100%; margin-top: 10px; border: none; border-radius: 11px; padding: 12px 14px; font-size: 13px; font-weight: 700; cursor: pointer; background: #fff; color: #000; }
+            .off-btn.sec { background: #343438; color: #eee; font-weight: 600; }
             .off-btn:disabled { opacity: .5; cursor: default; }
             .off-minor { background: none; border: none; color: #8e8e93; font-size: 11px; text-decoration: underline; padding: 8px 0 0; cursor: pointer; display: none; text-align: left; }
             .off-link { background: none; border: none; color: #ff453a; font-size: 12px; padding: 8px 0 0; cursor: pointer; display: none; }
-            .off-steps { margin: 9px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.55; color: #d1d1d6; }
-            .off-steps li { margin-bottom: 5px; }
+            .off-steps { margin: 9px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.55; color: #dcdce0; }
+            .off-steps li { margin-bottom: 6px; }
+            .off-kbd { display: inline-block; background: #3a3a3e; color: #fff; border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 700; }
         `;
         document.head.appendChild(st);
 
-        async function syncVirtualWorkerCache() {
-            if (!('caches' in window) || !window.__visionWorkerSrc) return;
+        function buildInstallUrl() {
+            const base = location.origin + location.pathname;
+            const p = new URLSearchParams();
+            p.set('install', '1');
+            if (offlinePassToken) p.set('ot', offlinePassToken);
+            return base + '?' + p.toString();
+        }
+
+        async function copyInstallLink(customMsg) {
+            const url = buildInstallUrl();
+            let copied = false;
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(url);
+                    copied = true;
+                }
+            } catch (_) {}
+            if (!copied) {
+                try {
+                    const ta = document.createElement('textarea');
+                    ta.value = url;
+                    ta.style.cssText = 'position:fixed;top:-999px;opacity:0';
+                    document.body.appendChild(ta);
+                    ta.focus(); ta.select();
+                    copied = document.execCommand('copy');
+                    document.body.removeChild(ta);
+                } catch (_) {}
+            }
+            if (copied) {
+                if (typeof clipHaptic === 'function') clipHaptic();
+                if (typeof toast === 'function') toast(customMsg || tr('Ссылка скопирована! Откройте Safari или Chrome и вставьте её в адресную строку'));
+            } else {
+                prompt(tr('Скопируйте ссылку и откройте её в Safari или Chrome:'), url);
+            }
+        }
+
+        async function syncShellExtrasCache() {
+            if (!('caches' in window)) return;
             try {
                 const shell = await caches.open(SHELL_CACHE);
-                await shell.put(new URL('./__vision_worker__.js', location.href).href, new Response(window.__visionWorkerSrc, {
-                    headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
-                }));
-                localStorage.setItem('pe_vw_cached', '1');
+                if (window.__visionWorkerSrc) {
+                    await shell.put(new URL('./__vision_worker__.js', location.href).href, new Response(window.__visionWorkerSrc, {
+                        headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
+                    }));
+                    localStorage.setItem('pe_vw_cached', '1');
+                }
+                // Кэшируем реальные PNG-иконки для мгновенной 1-клик установки WebAPK в Android Chrome
+                for (const sz of [192, 512]) {
+                    const url = new URL(`./icon-${sz}.png`, location.href).href;
+                    if (!(await shell.match(url))) {
+                        const cv = drawAppIcon(sz);
+                        const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+                        cv.width = cv.height = 1;
+                        if (blob) await shell.put(url, new Response(blob, { headers: { 'Content-Type': 'image/png' } }));
+                    }
+                }
             } catch (_) {}
         }
 
         if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
             navigator.serviceWorker.register('./sw.js', { scope: './' }).then(async () => {
                 await navigator.serviceWorker.ready;
-                await syncVirtualWorkerCache();
+                await syncShellExtrasCache();
             }).catch(e => console.warn('SW register skipped:', e));
-            navigator.serviceWorker.addEventListener('controllerchange', syncVirtualWorkerCache);
+            navigator.serviceWorker.addEventListener('controllerchange', syncShellExtrasCache);
         }
 
         const bottomNav = document.querySelector('.bottom-nav');
@@ -8295,7 +8379,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         sheet.id = 'offline-sheet';
         sheet.innerHTML = `
             <div class="off-head"><i></i><button class="off-close" id="off-x">✕</button></div>
-            <div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:2px" id="off-main-title">${tr('Работа без интернета')}</div>
+            <div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:2px">${tr('Работа без интернета')}</div>
             <div class="off-sub" id="off-main-sub">${tr('Два коротких шага — и редактор будет открываться в самолёте или за городом без сети.')}</div>
 
             <div id="off-cards">
@@ -8304,9 +8388,11 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                         <span id="off-pwa-title">${tr('Шаг 1 из 2 · Иконка на экран «Домой»')}</span>
                         <span class="off-pill" id="off-pwa-pill">PWA</span>
                     </div>
+                    <div class="off-warn" id="off-pwa-warn"></div>
                     <div class="off-sub" id="off-pwa-desc"></div>
-                    <button class="off-btn" id="off-pwa-btn" style="display:none"></button>
                     <ol class="off-steps" id="off-pwa-steps" style="display:none"></ol>
+                    <button class="off-btn" id="off-pwa-btn" style="display:none"></button>
+                    <button class="off-btn sec" id="off-copy-btn" style="display:none"></button>
                 </div>
 
                 <div class="off-card" id="off-ai-card">
@@ -8321,7 +8407,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     <button class="off-link" id="off-clear-btn">${tr('Очистить скачанные AI-модели')}</button>
                 </div>
 
-                <div class="off-card" id="off-base-card" style="order:3">
+                <div class="off-card" style="order:3">
                     <div class="off-row">
                         <span>${tr('Базовый редактор')}</span>
                         <span class="off-pill ok">✓ ${tr('В памяти')}</span>
@@ -8349,12 +8435,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             refreshOfflineUI();
         });
 
-        const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
-        const isInTelegram = () => Boolean(tg && tg.initData);
-        const isIos = () => /iPhone|iPad|iPod/i.test(navigator.userAgent);
-        const isMobile = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-        const isAiReady = () => localStorage.getItem('pe_ai_offline_ready') === '1';
-
         async function getStorageMB() {
             try {
                 if (navigator.storage && navigator.storage.estimate) {
@@ -8377,14 +8457,14 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             const standalone = isStandalone();
             const inTg = isInTelegram();
             const mobile = isMobile();
+            const ios = isIos();
+            const inApp = isInAppWebView();
             const ready = isAiReady();
-
-            // Нужно ли сначала увести пользователя на установку иконки, чтобы не качать 55 МБ дважды
             const installFirstMode = !standalone && (inTg || mobile);
 
             const pwaCard = el('off-pwa-card'), aiCard = el('off-ai-card');
-            const pwaTitle = el('off-pwa-title'), pwaPill = el('off-pwa-pill'), pwaDesc = el('off-pwa-desc');
-            const pwaBtn = el('off-pwa-btn'), pwaSteps = el('off-pwa-steps');
+            const pwaTitle = el('off-pwa-title'), pwaPill = el('off-pwa-pill'), pwaWarn = el('off-pwa-warn'), pwaDesc = el('off-pwa-desc');
+            const pwaBtn = el('off-pwa-btn'), copyBtn = el('off-copy-btn'), pwaSteps = el('off-pwa-steps');
             const aiTitle = el('off-ai-title'), aiPill = el('off-ai-pill'), aiDesc = el('off-ai-desc');
             const dlBtn = el('off-dl-btn'), forceBtn = el('off-force-dl-btn'), clrBtn = el('off-clear-btn');
 
@@ -8397,8 +8477,10 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 ? tr('Офлайн-версия полностью настроена: все пресеты и нейросети работают без сети.')
                 : tr('Два коротких шага — и редактор будет открываться в самолёте или за городом без сети.');
 
-            // --- Карточка установки (Шаг 1) ---
+            // --- Шаг 1: Установка иконки ---
+            pwaWarn.style.display = 'none';
             pwaBtn.style.display = 'none';
+            copyBtn.style.display = 'none';
             pwaSteps.style.display = 'none';
             pwaPill.className = 'off-pill';
 
@@ -8408,29 +8490,34 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 pwaPill.classList.add('ok');
                 pwaDesc.textContent = tr('Шаг 1 выполнен: редактор запускается напрямую из памяти телефона даже в авиарежиме.');
             } else if (inTg) {
-                pwaTitle.textContent = tr('Шаг 1 из 2 · Вынесите иконку');
+                pwaTitle.textContent = tr('Шаг 1 из 2 · Откройте в Safari / Chrome');
                 pwaPill.textContent = tr('Сейчас');
                 pwaPill.classList.add('step');
-                pwaDesc.textContent = tr('Внутри Telegram боты не открываются без связи с сервером. Откройте редактор в системном браузере — окно установки раскроется там автоматически:');
+                pwaDesc.textContent = ios
+                    ? tr('Внутри Telegram и его встроенного браузера Apple скрывает кнопку «На экран Домой». Скопируйте ссылку ниже, откройте само приложение Safari на iPhone и вставьте её в адресную строку:')
+                    : tr('Внутри Telegram боты не запускаются без сети. Скопируйте ссылку и вставьте её в браузер Chrome (или откройте через внешнее окно и выберите «Открыть в Chrome»):');
+
                 pwaBtn.style.display = 'block';
                 pwaBtn.className = 'off-btn';
-                pwaBtn.textContent = tr('1. Открыть в браузере для установки ↗');
-                pwaBtn.onclick = () => {
-                    const base = location.origin + location.pathname;
-                    const p = new URLSearchParams();
-                    p.set('install', '1');
-                    if (offlinePassToken) p.set('ot', offlinePassToken);
-                    const targetUrl = base + '?' + p.toString();
+                pwaBtn.textContent = ios ? tr('📋 Скопировать ссылку для Safari') : tr('📋 Скопировать ссылку для Chrome');
+                pwaBtn.onclick = () => copyInstallLink(ios
+                    ? tr('Скопировано! Сверните Telegram, откройте приложение Safari и вставьте ссылку')
+                    : tr('Скопировано! Сверните Telegram, откройте браузер Chrome и вставьте ссылку'));
+
+                copyBtn.style.display = 'block';
+                copyBtn.textContent = tr('Или открыть окно браузера ↗');
+                copyBtn.onclick = () => {
+                    const targetUrl = buildInstallUrl();
                     try { if (tg && tg.openLink) { tg.openLink(targetUrl); return; } } catch (_) {}
                     window.open(targetUrl, '_blank');
                 };
             } else if (deferredInstallPrompt) {
                 pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
-                pwaPill.textContent = tr('Сейчас');
+                pwaPill.textContent = tr('1 клик');
                 pwaPill.classList.add('step');
-                pwaDesc.textContent = tr('Нажмите кнопку ниже, чтобы добавить иконку Photo Editor на рабочий стол телефона, а затем откройте её:');
+                pwaDesc.textContent = tr('Нажмите кнопку ниже, чтобы установить иконку Photo Editor на рабочий стол телефона, а затем откройте её:');
                 pwaBtn.style.display = 'block';
-                pwaBtn.className = installFirstMode ? 'off-btn' : 'off-btn sec';
+                pwaBtn.className = 'off-btn';
                 pwaBtn.textContent = tr('📲 Установить на главный экран');
                 pwaBtn.onclick = async () => {
                     if (!deferredInstallPrompt) return;
@@ -8439,24 +8526,45 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     deferredInstallPrompt = null;
                     refreshOfflineUI();
                 };
-            } else if (isIos()) {
+            } else if (ios) {
                 pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
-                pwaPill.textContent = 'Safari';
+                pwaPill.textContent = 'iPhone';
                 pwaPill.classList.add('step');
-                pwaDesc.textContent = tr('Выполните 3 нажатия в Safari, чтобы создать офлайн-иконку (ваш статус подписки уже привязан к этой странице):');
+                pwaWarn.style.display = 'block';
+                pwaWarn.innerHTML = inApp
+                    ? tr('⚠️ <b>Вы открыли ссылку внутри окна Telegram!</b> Здесь кнопка «На экран Домой» вырезана системой. Нажмите <span class="off-kbd">⋯</span> вверху справа → <b>«Открыть в Safari»</b> (или значок <b>компаса 🧭</b> внизу), либо скопируйте ссылку кнопкой ниже и вставьте в приложение <b>Safari</b>.')
+                    : tr('💡 <b>Если в «Поделиться» нет кнопки «На экран Домой»:</b> проверьте, что вы не внутри окна Telegram (если в углу есть «Закрыть», <span class="off-kbd">⋯</span> или <b>компас 🧭</b> — переключитесь в само приложение <b>Safari</b>).');
+                pwaDesc.textContent = tr('Когда страница открыта в настоящем приложении Safari:');
                 pwaSteps.style.display = 'block';
                 pwaSteps.innerHTML = `
-                    <li>${tr('Нажмите иконку <b>«Поделиться»</b> (квадрат со стрелкой ↑ в панели Safari).')}</li>
-                    <li>${tr('Прокрутите меню и выберите <b>«На экран Домой»</b> → <b>«Добавить»</b>.')}</li>
-                    <li>${tr('Откройте новую иконку <b>Photo Editor</b> на экране телефона — она сразу предложит скачать AI-модели.')}</li>`;
+                    <li>${tr('Нажмите кнопку <b>«Поделиться»</b> <span class="off-kbd">↑</span> в панели Safari (на новой iOS 26 сначала нажмите <span class="off-kbd">•••</span> у адресной строки → «Поделиться»).')}</li>
+                    <li>${tr('<b>Пролистните открывшееся меню вверх</b> ниже цветных иконок контактов и мессенджеров — до текстовых строк со значками, и нажмите <b>«На экран «Домой»»</b> <span class="off-kbd">⊞ +</span> → <b>«Добавить»</b>.')}</li>
+                    <li>${tr('Запустите новую иконку <b>Photo Editor</b> с экрана телефона — она сразу предложит скачать AI-модели.')}</li>`;
+                copyBtn.style.display = 'block';
+                copyBtn.textContent = tr('📋 Скопировать ссылку (для вставки в Safari)');
+                copyBtn.onclick = () => copyInstallLink(tr('Ссылка скопирована! Откройте приложение Safari и вставьте её в адресную строку'));
+            } else if (mobile) {
+                pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
+                pwaPill.textContent = 'Android';
+                pwaPill.classList.add('step');
+                pwaWarn.style.display = 'block';
+                pwaWarn.innerHTML = tr('⚠️ <b>Не нажимайте «Поделиться»!</b> На Android кнопки установки нет в меню «Поделиться» — она находится прямо в главном меню браузера Chrome <span class="off-kbd">⋮</span>.');
+                pwaDesc.textContent = tr('Как добавить иконку на Android:');
+                pwaSteps.style.display = 'block';
+                pwaSteps.innerHTML = `
+                    <li>${tr('Если страница открылась внутри Telegram (рядом с адресом есть крестик ✕) — нажмите <span class="off-kbd">⋮</span> вверху справа → <b>«Открыть в Chrome»</b>.')}</li>
+                    <li>${tr('В самом <b>Chrome</b> нажмите <span class="off-kbd">⋮</span> (три точки в правом верхнем углу) и прямо в этом списке выберите <b>«Добавить на гл. экран»</b> или <b>«Установить приложение»</b>.')}</li>
+                    <li>${tr('Откройте появившуюся иконку на рабочем столе и скачайте AI-модели.')}</li>`;
+                copyBtn.style.display = 'block';
+                copyBtn.textContent = tr('📋 Скопировать ссылку для Chrome');
+                copyBtn.onclick = () => copyInstallLink(tr('Ссылка скопирована! Откройте Chrome и вставьте её в адресную строку'));
             } else {
-                pwaTitle.textContent = mobile ? tr('Шаг 1 из 2 · Добавьте на экран «Домой»') : tr('Установка отдельного окна');
-                pwaPill.textContent = tr('Браузер');
-                if (mobile) pwaPill.classList.add('step');
-                pwaDesc.textContent = tr('Откройте меню браузера (⋮) и выберите «Установить приложение» или «Добавить на главный экран», затем запустите появившуюся иконку.');
+                pwaTitle.textContent = tr('Установка отдельного окна');
+                pwaPill.textContent = tr('ПК / Браузер');
+                pwaDesc.textContent = tr('Нажмите на значок установки (монитор со стрелкой) справа в адресной строке Chrome / Edge или откройте меню (⋮) → «Установить приложение».');
             }
 
-            // --- Карточка AI-моделей (Шаг 2) ---
+            // --- Шаг 2: Скачивание AI-моделей ---
             if (!isDownloading) {
                 aiTitle.textContent = (standalone && ready) ? tr('AI-маски и 3D-глубина') : tr('Шаг 2 из 2 · AI-модели');
                 forceBtn.style.display = 'none';
@@ -8472,19 +8580,18 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     dlBtn.disabled = !navigator.onLine;
                     clrBtn.style.display = 'inline-block';
                 } else if (installFirstMode) {
-                    // Прячем главную кнопку 55 МБ в Telegram и мобильной вкладке, чтобы пользователь не качал модели дважды
-                    aiPill.textContent = tr('После установки');
+                    aiPill.textContent = tr('После Шага 1');
                     aiPill.className = 'off-pill';
                     aiDesc.textContent = inTg
-                        ? tr('Память Telegram и браузера разделена. Чтобы не скачивать 55 МБ дважды, загрузите модели уже внутри новой иконки на экране «Домой».')
-                        : tr('Как только вы откроете иконку Photo Editor с экрана «Домой», это окно раскроется само и предложит скачать модели (~55 МБ) один раз.');
+                        ? tr('Память Telegram и браузера разделена. Чтобы не качать 55 МБ дважды, нажмите кнопку скачивания уже внутри новой иконки на экране «Домой».')
+                        : tr('Сначала добавьте иконку на экран «Домой» (Шаг 1 выше). При первом запуске иконки это окно откроется само для загрузки моделей (~55 МБ).');
                     dlBtn.style.display = 'none';
                     clrBtn.style.display = 'none';
                     if (navigator.onLine) {
                         forceBtn.style.display = 'inline-block';
                         forceBtn.textContent = inTg
-                            ? tr('Нужно ускорить AI только внутри Telegram? Скачать сюда (~55 МБ)')
-                            : tr('Скачать только в этот браузер без установки иконки (~55 МБ)');
+                            ? tr('Ускорить AI только внутри Telegram? Скачать сюда (~55 МБ)')
+                            : tr('Скачать только в этот браузер без иконки (~55 МБ)');
                     }
                 } else {
                     aiPill.textContent = '~55 МБ';
@@ -8518,7 +8625,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 if (navigator.storage && navigator.storage.persist) {
                     try { await navigator.storage.persist(); } catch (_) {}
                 }
-                await syncVirtualWorkerCache();
+                await syncShellExtrasCache();
                 const aiCache = await caches.open(AI_CACHE);
                 const totalExpectedBytes = AI_FILES.reduce((s, f) => s + f.mb * 1024 * 1024, 0);
                 let downloadedBytes = 0;
@@ -8628,7 +8735,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             if (sheet.classList.contains('open')) refreshOfflineUI();
         });
 
-        // Автооткрытие шторки: 1) в браузере сразу после клика из Telegram (?install=1), 2) при самом первом запуске новой иконки с экрана «Домой»
         const autoOpenInBrowser = !isInTelegram() && !isStandalone() && window.__fromInstallLink;
         const autoOpenFirstPwa = isStandalone() && !isAiReady() && !localStorage.getItem('pe_pwa_first_prompted');
         if (autoOpenInBrowser || autoOpenFirstPwa) {
@@ -8638,7 +8744,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             setTimeout(openOfflineSheet, 180);
         }
 
-        // Финальный слайд туториала #wt (и защита от перекрытия открытой шторки установки)
+        // --- Финальный шаг в туториале #wt БЕЗ MutationObserver (без зависания на шаге FX) ---
         const wtIc = document.getElementById('wt-ic');
         const wtT = document.getElementById('wt-t');
         const wtD = document.getElementById('wt-d');
@@ -8646,61 +8752,88 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         const wtNext = document.getElementById('wt-next');
 
         if (wt && wtIc && wtT && wtD && wtDots && wtNext) {
-            let onOffStep = false, mutLock = false;
+            let onOffStep = false;
 
-            function syncTutorialDots() {
+            function syncTutorialUI() {
                 if (sheet.classList.contains('open') && wt.classList.contains('on')) {
                     dismissWalkthroughIfOpen();
                     return;
                 }
-                if (mutLock || onOffStep || !wt.classList.contains('on')) return;
-                mutLock = true;
-                try {
-                    if (!wtDots.querySelector('.wt-off-dot')) {
-                        const extraDot = document.createElement('i');
-                        extraDot.className = 'wt-off-dot';
-                        wtDots.appendChild(extraDot);
-                    }
-                    const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
-                    const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
-                    if (isLastOrig) wtNext.textContent = tr('Далее');
-                } finally {
-                    mutLock = false;
+                if (!wt.classList.contains('on') || onOffStep) return;
+                if (!wtDots.querySelector('.wt-off-dot')) {
+                    const extraDot = document.createElement('i');
+                    extraDot.className = 'wt-off-dot';
+                    wtDots.appendChild(extraDot);
+                }
+                const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
+                const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
+                const nextTxt = tr('Далее');
+                if (isLastOrig && wtNext.textContent !== nextTxt) {
+                    wtNext.textContent = nextTxt;
                 }
             }
 
-            const wtObs = new MutationObserver(syncTutorialDots);
-            wtObs.observe(wt, { attributes: true, childList: true, subtree: true });
-
-            wtNext.addEventListener('click', e => {
+            // Перехватываем клик на уровне window (раньше всех обработчиков #wt)
+            window.addEventListener('click', e => {
                 if (!wt.classList.contains('on')) return;
-                if (onOffStep) { onOffStep = false; return; }
+                const btn = e.target && e.target.closest && e.target.closest('#wt button');
+                if (!btn) return;
+
+                if (btn.id === 'wt-open-off') {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    onOffStep = false;
+                    dismissWalkthroughIfOpen();
+                    openOfflineSheet();
+                    return;
+                }
+
+                if (btn.id !== 'wt-next') {
+                    // Нажата кнопка «Пропустить» / закрытие
+                    onOffStep = false;
+                    return;
+                }
+
+                if (onOffStep) {
+                    // Мы уже на слайде «Работа без интернета» и нажали «Готово» -> даём родному коду штатно закрыть туториал
+                    onOffStep = false;
+                    setTimeout(() => wt.classList.remove('on'), 0);
+                    return;
+                }
+
                 const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
                 const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
-                if (!isLastOrig) return;
+                if (!isLastOrig) {
+                    // Обычный переход между родными шагами (Пресеты -> Инструменты -> FX)
+                    requestAnimationFrame(syncTutorialUI);
+                    return;
+                }
 
+                // Пользователь нажал «Далее» на последнем родном шаге (FX) -> показываем слайд про офлайн
                 e.preventDefault();
                 e.stopImmediatePropagation();
+                e.stopPropagation();
                 onOffStep = true;
-                mutLock = true;
-                try {
-                    wtDots.querySelectorAll('i').forEach(d => d.classList.toggle('on', d.classList.contains('wt-off-dot')));
-                    wtIc.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg>`;
-                    wtT.textContent = tr('Работа без интернета');
-                    wtD.innerHTML = `${tr('Нажмите на иконку облака со стрелкой в нижней панели, чтобы за минуту вынести иконку редактора на экран «Домой» и скачать AI-модели для работы в самолёте без сети.')}<br><button type="button" id="wt-open-off" style="margin-top:10px;background:#2a2a2c;border:1px solid #444;color:#fff;border-radius:10px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer">${tr('Настроить офлайн-режим')}</button>`;
-                    wtNext.textContent = tr('Готово');
-                    const openBtn = document.getElementById('wt-open-off');
-                    if (openBtn) openBtn.onclick = () => { onOffStep = false; wtNext.click(); openOfflineSheet(); };
-                } finally {
-                    mutLock = false;
+
+                if (!wtDots.querySelector('.wt-off-dot')) {
+                    const extraDot = document.createElement('i');
+                    extraDot.className = 'wt-off-dot';
+                    wtDots.appendChild(extraDot);
                 }
+                wtDots.querySelectorAll('i').forEach(d => d.classList.toggle('on', d.classList.contains('wt-off-dot')));
+                wtIc.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg>`;
+                wtT.textContent = tr('Работа без интернета');
+                wtD.innerHTML = `${tr('Нажмите на иконку облака со стрелкой в нижней панели, чтобы вынести иконку редактора на экран «Домой» через Safari / Chrome и скачать AI-модели для работы в самолёте без сети.')}<br><button type="button" id="wt-open-off" style="margin-top:10px;background:#2a2a2c;border:1px solid #444;color:#fff;border-radius:10px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer">${tr('Настроить офлайн-режим')}</button>`;
+                wtNext.textContent = tr('Готово');
             }, true);
 
-            wt.addEventListener('click', e => {
-                if (e.target && e.target.tagName === 'BUTTON' && e.target.id !== 'wt-next' && e.target.id !== 'wt-open-off') {
-                    onOffStep = false;
-                }
-            }, true);
+            // Обновляем точки при любом обычном клике, если туториал открыт заново
+            window.addEventListener('click', () => {
+                if (wt.classList.contains('on') && !onOffStep) requestAnimationFrame(syncTutorialUI);
+            }, false);
+
+            syncTutorialUI();
+            requestAnimationFrame(syncTutorialUI);
         }
 
         updateNavDot();
