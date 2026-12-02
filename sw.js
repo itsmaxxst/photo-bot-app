@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'pe-shell-v1';
+const SHELL_CACHE = 'pe-shell-v2';
 const AI_CACHE = 'pe-ai-v1';
 
 const SHELL_URLS = [
@@ -11,22 +11,37 @@ const SHELL_URLS = [
     'https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.js'
 ];
 
+let bypassAiUntil = 0;
+
+self.addEventListener('message', event => {
+    const d = event.data || {};
+    if (d.type === 'PE_BYPASS_AI') {
+        bypassAiUntil = d.active ? (Date.now() + (d.ms || 180000)) : 0;
+    }
+});
+
 function isAiAsset(urlStr) {
     return /cdn\.jsdelivr\.net\/npm\/(@mediapipe|@huggingface|@xenova|onnxruntime-web)|storage\.googleapis\.com\/mediapipe-models|huggingface\.co\/|hf\.co\//i.test(urlStr);
 }
 
-// Убирает флаг response.redirected (важно для Safari/WebKit при 302 редиректах Hugging Face CDN)
-async function cleanResponse(res) {
+// Снимает флаг redirected без буферизации всего файла в RAM
+function stripRedirectStream(res) {
     if (!res || res.type === 'opaque' || !res.redirected) return res;
-    const headers = new Headers(res.headers);
-    const body = await res.arrayBuffer();
-    return new Response(body, { status: res.status, statusText: res.statusText, headers });
+    return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: new Headers(res.headers)
+    });
 }
 
 async function cacheUrlSafe(cache, url) {
     try {
         const res = await fetch(url, { cache: 'reload' });
-        if (res.ok) { await cache.put(url, await cleanResponse(res)); return; }
+        if (res.ok) {
+            const buf = await res.arrayBuffer();
+            await cache.put(url, new Response(buf, { status: 200, headers: new Headers(res.headers) }));
+            return;
+        }
     } catch (_) {}
     try {
         const opaque = await fetch(new Request(url, { mode: 'no-cors' }));
@@ -55,10 +70,8 @@ self.addEventListener('fetch', event => {
     if (req.method !== 'GET') return;
     const url = new URL(req.url);
 
-    // API статуса подписки всегда обрабатывается клиентским кодом напрямую
     if (url.pathname.startsWith('/api/')) return;
 
-    // Виртуальный однодоменный файл для Web Worker нейросетей (нужен для перехвата import() в авиарежиме на iOS)
     if (url.origin === self.location.origin && url.pathname.endsWith('/__vision_worker__.js')) {
         event.respondWith((async () => {
             const shell = await caches.open(SHELL_CACHE);
@@ -79,35 +92,42 @@ self.addEventListener('fetch', event => {
         return;
     }
 
-    // Cache-First для всех весов нейросетей, конфигов и WASM-файлов (скачиваются 1 раз и работают вечно офлайн)
+    // Веса моделей и WASM: во время ручного скачивания пропускаем напрямую, в остальное время — Cache-First
     if (isAiAsset(req.url)) {
+        if (Date.now() < bypassAiUntil) return;
+
         event.respondWith((async () => {
             const aiCache = await caches.open(AI_CACHE);
-            const cached = await aiCache.match(req.url) || await aiCache.match(req);
+            const cached = await aiCache.match(req.url) || await aiCache.match(req, { ignoreSearch: true });
             if (cached) return cached;
 
-            const tfCache = await caches.open('transformers-cache');
-            const tfHit = await tfCache.match(req.url) || await tfCache.match(req);
-            if (tfHit) return tfHit;
+            try {
+                const tfCache = await caches.open('transformers-cache');
+                const tfHit = await tfCache.match(req.url) || await tfCache.match(req, { ignoreSearch: true });
+                if (tfHit) return tfHit;
+            } catch (_) {}
 
             const net = await fetch(req);
-            if (net && (net.ok || net.type === 'opaque')) {
-                const clean = await cleanResponse(net.clone());
-                event.waitUntil(aiCache.put(req.url, clean));
-                return clean.clone();
+            if (net && net.status === 200 && net.type !== 'opaque') {
+                const clean = stripRedirectStream(net);
+                const copyForCache = clean.clone(); // Клонируем ДО вызова put()
+                event.waitUntil(aiCache.put(req.url, copyForCache).catch(() => {}));
+                return clean;
             }
             return net;
         })());
         return;
     }
 
-    // Навигация по странице (запуск иконки с экрана «Домой» в авиарежиме, в том числе с #хешем)
     if (req.mode === 'navigate') {
         event.respondWith((async () => {
             const shell = await caches.open(SHELL_CACHE);
             try {
                 const fresh = await fetch(req);
-                if (fresh && fresh.ok) shell.put('./index.html', fresh.clone());
+                if (fresh && fresh.status === 200) {
+                    const copy = fresh.clone();
+                    event.waitUntil(shell.put('./index.html', copy).catch(() => {}));
+                }
                 return fresh;
             } catch (_) {
                 return (await shell.match('./index.html')) || (await shell.match('./')) || Response.error();
@@ -116,13 +136,15 @@ self.addEventListener('fetch', event => {
         return;
     }
 
-    // Stale-While-Revalidate для оболочки редактора и скриптов CDN
     event.respondWith((async () => {
         const shell = await caches.open(SHELL_CACHE);
         const cached = await shell.match(req.url) || await shell.match(req, { ignoreSearch: true });
-        const fetchPromise = fetch(req).then(async net => {
-            if (net && (net.ok || net.type === 'opaque')) {
-                await shell.put(req.url, await cleanResponse(net.clone()));
+        const fetchPromise = fetch(req).then(net => {
+            if (net && net.status === 200 && net.type !== 'opaque') {
+                const clean = stripRedirectStream(net);
+                const copy = clean.clone();
+                shell.put(req.url, copy).catch(() => {});
+                return clean;
             }
             return net;
         }).catch(() => null);
