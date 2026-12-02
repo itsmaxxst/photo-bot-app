@@ -68,6 +68,17 @@ self.addEventListener('fetch', event => {
         return;
     }
 
+    if (url.origin === self.location.origin && /\/icon-(192|512)\.png$/.test(url.pathname)) {
+        event.respondWith((async () => {
+            const shell = await caches.open(SHELL_CACHE);
+            const hit = await shell.match(req, { ignoreSearch: true });
+            if (hit) return hit;
+            const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#121212"/><circle cx="256" cy="256" r="136" fill="none" stroke="#ffffff" stroke-width="28"/><circle cx="256" cy="256" r="56" fill="#ffffff"/></svg>`;
+            return new Response(svg, { headers: { 'Content-Type': 'image/svg+xml' } });
+        })());
+        return;
+    }
+
     // Cache-First для всех весов нейросетей, конфигов и WASM-файлов (скачиваются 1 раз и работают вечно офлайн)
     if (isAiAsset(req.url)) {
         event.respondWith((async () => {
