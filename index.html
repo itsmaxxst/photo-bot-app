@@ -4502,8 +4502,9 @@
     let previewBlobUrl = null;
     let _imgSession = 0;
 
-    const imgRevs = new Map(); // rev -> { rev, fullUrl, prevUrl, paidBrushes: { dodgeburn, fog } }
-    let _nextImgRev = 0, baseImgRev = 0, curImgRev = 0, _revLoadToken = 0, _internalImgLoad = false;
+    const PIXEL_EDIT_KEYS = ['crop', 'dodgeburn', 'fog', 'blurbrush', 'heal', 'detail'];
+    const imgRevs = new Map(); // rev -> { rev, fullUrl, prevUrl, paidBrushes: { crop, dodgeburn, fog, blurbrush, heal, detail } }
+    let _nextImgRev = 0, baseImgRev = 0, curImgRev = 0, _revLoadToken = 0, _internalImgLoad = false, _cropWasOpenUntil = 0;
 
     function revokeUrl(u) { if (u && u.startsWith('blob:')) { try { URL.revokeObjectURL(u); } catch (e) {} } }
 
@@ -4513,8 +4514,10 @@
     }
     function syncPaidBrushSettings() {
         const pb = curPaidBrushes();
-        currentSettings.dodgeburn = pb.dodgeburn ? 1 : 0;
-        currentSettings.fog = pb.fog ? 1 : 0;
+        PIXEL_EDIT_KEYS.forEach(k => { currentSettings[k] = pb[k] ? 1 : 0; });
+    }
+    function hasPixelEdits() {
+        return Boolean(fxTexture && baseImgRev && curImgRev && curImgRev !== baseImgRev && imgRevs.has(baseImgRev));
     }
 
     function registerImgRev(fullUrl, prevUrl, paidBrushes) {
@@ -4546,7 +4549,6 @@
         collectFrom(typeof undoStack !== 'undefined' ? undoStack : null);
         collectFrom(typeof redoStack !== 'undefined' ? redoStack : null);
 
-        // Ограничиваем максимум 10 живых ревизий в памяти (самые старые вытесняются)
         const allRevs = Array.from(imgRevs.keys()).sort((a, b) => a - b);
         const drop = new Set();
         allRevs.forEach(r => { if (!keep.has(r)) drop.add(r); });
@@ -4574,6 +4576,7 @@
         const session = _imgSession;
         const token = ++_revLoadToken;
         curImgRev = rev;
+        window.subjMask = null;
         syncPaidBrushSettings();
         updateLockState();
 
@@ -4591,22 +4594,25 @@
             updatePhotoFilterNow();
             updateLockState();
             if (window.refreshPresetThumbs) window.refreshPresetThumbs();
+            if (window.syncResetAndDotsUI) window.syncResetAndDotsUI();
             if (onDone) onDone();
         };
         previewImg.src = entry.prevUrl;
     }
 
-    // Если внешний обработчик (перспектива в кропе / вставка из буфера) обновил previewImg напрямую — подхватываем в историю
     previewImg.addEventListener('load', () => {
         if (_internalImgLoad || !previewImg.src) return;
         const cur = imgRevs.get(curImgRev);
         if (!cur || cur.prevUrl !== previewImg.src) {
             const isBase = !baseImgRev;
-            const r = registerImgRev(originalImage.src || previewImg.src, previewImg.src, cur ? cur.paidBrushes : {});
+            const fromCrop = !isBase && (cropPanel.classList.contains('active') || Date.now() < _cropWasOpenUntil);
+            const nextMods = isBase ? {} : { ...(cur ? cur.paidBrushes : {}), ...(fromCrop ? { crop: 1 } : {}) };
+            const r = registerImgRev(originalImage.src || previewImg.src, previewImg.src, nextMods);
             if (isBase) baseImgRev = r;
             if (typeof histCommit === 'function') setTimeout(histCommit, 20);
         }
         if (window.refreshPresetThumbs) window.refreshPresetThumbs();
+        if (window.syncResetAndDotsUI) window.syncResetAndDotsUI();
     });
 
     // Ступенчатое сжатие больших (48 МП) кадров по 0.5x убирает муар и «лесенку» на волосах и мелких деталях
@@ -4688,7 +4694,7 @@
     document.getElementById('btn-apply-crop').onclick = () => {
         if (!cropperInstance) return;
         const session = _imgSession;
-        const prevBrushes = { ...curPaidBrushes() };
+        const prevBrushes = { ...curPaidBrushes(), crop: 1 };
         const canvas = cropperInstance.getCroppedCanvas({
             imageSmoothingEnabled: true,
             imageSmoothingQuality: 'high',
@@ -5036,8 +5042,7 @@
         if (apply && dbDirty) {
             const session = _imgSession;
             const usedTool = dbTool;
-            const nextPaid = { ...curPaidBrushes() };
-            if (usedTool === 'dodgeburn' || usedTool === 'fog') nextPaid[usedTool] = 1;
+            const nextPaid = { ...curPaidBrushes(), [usedTool]: 1 };
             dbRefresh();
 
             let fullReady = null, prevReady = null;
@@ -7986,6 +7991,123 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             if (sc) tg.showConfirm = (m, cb) => sc.call(tg, T(m), cb);
         } catch (e) {}
         if (navigator.share) { const sh = navigator.share; navigator.share = d => sh.call(navigator, d && d.title ? { ...d, title: T(d.title) } : d); }
+    })();
+    // ===================== СБРОСИТЬ ВСЕ + ТОЧКИ АКТИВНОСТИ ДЛЯ CROP И BRUSH =====================
+    (function () {
+        if (typeof BRUSH_IDS !== 'undefined' && !BRUSH_IDS.includes('crop')) BRUSH_IDS.push('crop');
+
+        const _origCloseCropper = closeCropper;
+        closeCropper = function () {
+            _cropWasOpenUntil = Date.now() + 600;
+            _origCloseCropper();
+            syncResetAndDotsUI();
+        };
+
+        function isAnyPhotoEdited() {
+            if (!fxTexture) return false;
+            if (hasPixelEdits()) return true;
+            if (activePresetId && activePresetId !== 'none') return true;
+            if (Object.keys(defaultSettings).some(k => Math.abs((currentSettings[k] || 0) - (defaultSettings[k] || 0)) > 1e-6)) return true;
+            const dFx = fxDefaults();
+            for (const k in dFx) {
+                if (k === 'dsDate') continue;
+                if (JSON.stringify(fxs[k]) !== JSON.stringify(dFx[k])) return true;
+            }
+            return false;
+        }
+
+        function getToolCardId(el, idx, isToolsTab) {
+            if (el.dataset && (el.dataset.id || el.dataset.tool)) return el.dataset.id || el.dataset.tool;
+            const oc = el.getAttribute('onclick') || '';
+            const m = /openTool\(\s*['"]([^'"]+)['"]\s*\)/.exec(oc);
+            if (m) return m[1];
+            if (isToolsTab && toolsData[idx]) return toolsData[idx].id;
+            return '';
+        }
+
+        function syncResetAndDotsUI() {
+            const mods = hasPixelEdits() ? curPaidBrushes() : {};
+            const actNav = document.querySelector('.nav-item.active');
+            const isToolsTab = !!(actNav && actNav.getAttribute('data-tab') === 'tools');
+
+            itemsContainer.querySelectorAll('.tool-item').forEach((el, idx) => {
+                const id = getToolCardId(el, idx, isToolsTab);
+                if (!PIXEL_EDIT_KEYS.includes(id)) return;
+                if (!el.querySelector('.edit-dot')) {
+                    const dot = document.createElement('i');
+                    dot.className = 'edit-dot';
+                    el.appendChild(dot);
+                }
+                el.classList.toggle('edited', !!mods[id]);
+            });
+
+            const anyEdited = isAnyPhotoEdited();
+            document.querySelectorAll('.sub-tab.reset-all').forEach(btn => {
+                btn.classList.toggle('off', !anyEdited);
+            });
+        }
+        window.syncResetAndDotsUI = syncResetAndDotsUI;
+
+        const _rt = renderTools, _rf = renderFx, _rp = renderPresets, _ul = updateLockState, _up = updatePhotoFilterNow;
+        renderTools = function () { _rt.apply(this, arguments); syncResetAndDotsUI(); };
+        renderFx = function () { _rf.apply(this, arguments); syncResetAndDotsUI(); };
+        renderPresets = function () { _rp.apply(this, arguments); syncResetAndDotsUI(); };
+        updateLockState = function () { _ul.apply(this, arguments); syncResetAndDotsUI(); };
+        updatePhotoFilterNow = function () { _up.apply(this, arguments); syncResetAndDotsUI(); };
+
+        function refreshActiveTabUI() {
+            const act = document.querySelector('.nav-item.active');
+            const tab = act ? act.getAttribute('data-tab') : 'presets';
+            if (tab === 'tools') renderTools();
+            else if (tab === 'fx') renderFx();
+            else renderPresets(currentTab);
+            kIconSync();
+            syncResetAndDotsUI();
+        }
+
+        function resetAllPhotoEdits() {
+            if (!fxTexture || histBusy() || !isAnyPhotoEdited()) return;
+            histCommit(); // сохраняем состояние до сброса в стек Undo
+
+            closeSlider();
+            activePresetId = 'none';
+            presetSettings = { ...defaultSettings };
+            currentSettings = { ...defaultSettings };
+            fxs = { ...fxDefaults(), dsDate: fxs.dsDate };
+            presetK = 1;
+            presetFlashOv = null;
+
+            const cxS = document.getElementById('cx-straight'), cxV = document.getElementById('cx-val');
+            if (cxS) cxS.value = 0;
+            if (cxV) cxV.textContent = '0°';
+
+            const finish = () => {
+                syncPaidBrushSettings();
+                updatePhotoFilterNow();
+                updateLockState();
+                refreshActiveTabUI();
+                if (window.refreshVariantSuggestion) window.refreshVariantSuggestion();
+                if (window.refreshSubjectLook) window.refreshSubjectLook();
+                histCommit();
+                if (typeof toast === 'function') toast(typeof T === 'function' ? T('Все изменения сброшены') : 'Все изменения сброшены');
+                if (typeof clipHaptic === 'function') clipHaptic();
+            };
+
+            if (hasPixelEdits()) restoreImgRev(baseImgRev, finish);
+            else finish();
+        }
+
+        // Перехватываем клик по «СБРОСИТЬ ВСЕ» на фазе захвата, чтобы сбрасывать и параметры, и пиксели (кроп + кисти)
+        document.addEventListener('click', e => {
+            const btn = e.target && e.target.closest && e.target.closest('.sub-tab.reset-all');
+            if (!btn) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            if (btn.classList.contains('off')) return;
+            resetAllPhotoEdits();
+        }, true);
+
+        syncResetAndDotsUI();
     })();
 </script>
 </body>
