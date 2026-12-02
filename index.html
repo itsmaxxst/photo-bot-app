@@ -8896,90 +8896,300 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             setTimeout(openOfflineSheet, 180);
         }
 
-        // --- Финальный шаг в туториале #wt ---
+        // --- Полноценный контроллер туториала #wt (все шарики сразу + инверсия свайпа + свайп до офлайн-шага) ---
+        const wtCard = wt && wt.firstElementChild;
         const wtIc = document.getElementById('wt-ic');
         const wtT = document.getElementById('wt-t');
         const wtD = document.getElementById('wt-d');
         const wtDots = document.getElementById('wt-dots');
         const wtNext = document.getElementById('wt-next');
+        const wtSkip = wt && wt.querySelector('#wt-b button:not(#wt-next)');
 
-        if (wt && wtIc && wtT && wtD && wtDots && wtNext) {
-            let onOffStep = false;
+        if (wt && wtCard && wtIc && wtT && wtD && wtDots && wtNext) {
+            wt.style.touchAction = 'pan-y';
+            let wtSlides = [];
+            let curStep = 0;
+            let harvesting = false;
+            let allowNativePass = false;
+            let wasOpen = false;
+            let detectedNextDir = 0; // направление dx для перехода на следующий шаг (автоинверсия от текущего)
+            let nextLabel = tr('Далее');
+            let doneLabel = tr('Готово');
+            let skipLabel0 = tr('Пропустить');
+            let skipLabelStep = skipLabel0;
+            let lastSwipeAt = 0;
 
-            function syncTutorialUI() {
-                if (sheet.classList.contains('open') && wt.classList.contains('on')) {
-                    dismissWalkthroughIfOpen();
+            function getNativeDotIndex() {
+                return Array.from(wtDots.querySelectorAll('i')).findIndex(d => d.classList.contains('on'));
+            }
+
+            function renderWtStep(step) {
+                if (!wtSlides.length) return;
+                curStep = Math.max(0, Math.min(wtSlides.length - 1, step));
+                const s = wtSlides[curStep];
+                wtIc.innerHTML = s.ic;
+                wtT.innerHTML = s.t;
+                wtD.innerHTML = s.d;
+                wtDots.innerHTML = wtSlides.map((_, i) => `<i data-wt-idx="${i}" class="${i === curStep ? 'on' : ''}" style="cursor:pointer"></i>`).join('');
+                wtNext.textContent = (curStep === wtSlides.length - 1) ? doneLabel : nextLabel;
+                if (wtSkip) wtSkip.textContent = (curStep === 0) ? skipLabel0 : skipLabelStep;
+            }
+
+            function finishNativeWalkthrough() {
+                if (!wt.classList.contains('on')) return;
+                allowNativePass = true;
+                try {
+                    // Нативный индекс стоит на последнем родном слайде, поэтому один клик штатно сохраняет флаг в localStorage и закрывает окно
+                    wtNext.click();
+                    if (wt.classList.contains('on') && wtSkip) wtSkip.click();
+                    wt.classList.remove('on');
+                } finally {
+                    allowNativePass = false;
+                    wasOpen = false;
+                }
+            }
+            dismissWalkthroughIfOpen = finishNativeWalkthrough;
+
+            function harvestSlidesAndOpen() {
+                if (sheet.classList.contains('open')) {
+                    finishNativeWalkthrough();
                     return;
                 }
-                if (!wt.classList.contains('on') || onOffStep) return;
-                if (!wtDots.querySelector('.wt-off-dot')) {
-                    const extraDot = document.createElement('i');
-                    extraDot.className = 'wt-off-dot';
-                    wtDots.appendChild(extraDot);
+                const N = wtDots.querySelectorAll('i').length;
+                if (!N) return;
+
+                // Если открылось повторно не с 0-го кружка, просто рисуем уже собранные слайды
+                if (getNativeDotIndex() !== 0 && wtSlides.length > N) {
+                    renderWtStep(0);
+                    return;
                 }
-                const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
-                const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
-                const nextTxt = tr('Далее');
-                if (isLastOrig && wtNext.textContent !== nextTxt) {
-                    wtNext.textContent = nextTxt;
+
+                harvesting = true;
+                try {
+                    const captured = new Array(N);
+                    const readSlide = () => ({
+                        ic: wtIc.innerHTML,
+                        t: wtT.innerHTML,
+                        d: wtD.innerHTML
+                    });
+
+                    captured[0] = readSlide();
+                    nextLabel = wtNext.textContent || tr('Далее');
+                    skipLabel0 = wtSkip ? wtSkip.textContent : tr('Пропустить');
+                    skipLabelStep = skipLabel0;
+
+                    // Проверяем, в какую сторону сейчас срабатывает родной свайп, и разворачиваем его наоборот
+                    if (detectedNextDir === 0 && N > 1) {
+                        const fireTouch = (x1, x2) => {
+                            const p1 = { identifier: 1, target: wtCard, clientX: x1, clientY: 200, pageX: x1, pageY: 200, screenX: x1, screenY: 200 };
+                            const p2 = { identifier: 1, target: wtCard, clientX: x2, clientY: 200, pageX: x2, pageY: 200, screenX: x2, screenY: 200 };
+                            const e1 = new Event('touchstart', { bubbles: true, cancelable: true });
+                            e1.touches = [p1]; e1.targetTouches = [p1]; e1.changedTouches = [p1];
+                            wtCard.dispatchEvent(e1);
+                            const e2 = new Event('touchend', { bubbles: true, cancelable: true });
+                            e2.touches = []; e2.targetTouches = []; e2.changedTouches = [p2];
+                            wtCard.dispatchEvent(e2);
+                        };
+                        const firePtr = (x1, x2) => {
+                            if (typeof PointerEvent !== 'undefined') {
+                                wtCard.dispatchEvent(new PointerEvent('pointerdown', { clientX: x1, clientY: 200, pointerId: 1, isPrimary: true, bubbles: true }));
+                                wtCard.dispatchEvent(new PointerEvent('pointerup', { clientX: x2, clientY: 200, pointerId: 1, isPrimary: true, bubbles: true }));
+                            }
+                            wtCard.dispatchEvent(new MouseEvent('mousedown', { clientX: x1, clientY: 200, bubbles: true }));
+                            wtCard.dispatchEvent(new MouseEvent('mouseup', { clientX: x2, clientY: 200, bubbles: true }));
+                        };
+
+                        try { fireTouch(100, 240); } catch (_) {}
+                        if (getNativeDotIndex() === 1) {
+                            detectedNextDir = -1; // родной шёл вперёд при свайпе вправо -> делаем вперёд при свайпе влево
+                        } else {
+                            try { fireTouch(240, 100); } catch (_) {}
+                            if (getNativeDotIndex() === 1) {
+                                detectedNextDir = 1; // родной шёл вперёд при свайпе влево -> разворачиваем вправо
+                            } else {
+                                try { firePtr(100, 240); } catch (_) {}
+                                if (getNativeDotIndex() === 1) detectedNextDir = -1;
+                                else {
+                                    try { firePtr(240, 100); } catch (_) {}
+                                    if (getNativeDotIndex() === 1) detectedNextDir = 1;
+                                }
+                            }
+                        }
+                        if (detectedNextDir === 0) detectedNextDir = -1;
+                    }
+
+                    // Собираем остальные родные шаги до N - 1, не закрывая окно туториала
+                    let guard = 0;
+                    while (guard++ < N + 2) {
+                        const idx = getNativeDotIndex();
+                        if (idx >= 0 && idx < N && !captured[idx]) {
+                            captured[idx] = readSlide();
+                            if (idx === 1 && wtSkip) skipLabelStep = wtSkip.textContent;
+                        }
+                        if (idx >= N - 1) break;
+                        wtNext.click();
+                    }
+                    doneLabel = wtNext.textContent || tr('Готово');
+
+                    // Включаем офлайн-слайд прямо в общий список шагов
+                    captured.push({
+                        ic: `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg>`,
+                        t: tr('Работа без интернета'),
+                        d: `${tr('Нажмите на иконку облака со стрелкой в нижней панели, чтобы вынести иконку редактора на экран «Домой» через Safari / Chrome и скачать AI-модели для работы в самолёте без сети.')}<br><button type="button" id="wt-open-off" style="margin-top:10px;background:#2a2a2c;border:1px solid #444;color:#fff;border-radius:10px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer">${tr('Настроить офлайн-режим')}</button>`
+                    });
+
+                    wtSlides = captured.filter(Boolean);
+                } finally {
+                    harvesting = false;
+                }
+
+                renderWtStep(0);
+            }
+
+            // Следим только за классом самого #wt (без subtree/childList, чтобы никогда не зависали кнопки)
+            const wtClassObs = new MutationObserver(() => {
+                const isOpen = wt.classList.contains('on');
+                if (isOpen && !wasOpen) {
+                    wasOpen = true;
+                    harvestSlidesAndOpen();
+                } else if (!isOpen) {
+                    wasOpen = false;
+                }
+            });
+            wtClassObs.observe(wt, { attributes: true, attributeFilter: ['class'] });
+
+            // Перехватываем свайпы раньше родного обработчика и ведём по всем шагам, включая офлайн
+            let swActive = false, swMoved = false, swX0 = 0, swY0 = 0, swLastX = 0;
+
+            function swStart(x, y, target) {
+                if (!wt.classList.contains('on') || harvesting || allowNativePass) return false;
+                if (!wtCard.contains(target)) return false;
+                swActive = true;
+                swMoved = false;
+                swX0 = swLastX = x;
+                swY0 = y;
+                return true;
+            }
+            function swMove(x, y, ev) {
+                if (!swActive) return;
+                const dx = x - swX0, dy = y - swY0;
+                if (!swMoved) {
+                    if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 10) { swActive = false; return; }
+                    if (Math.abs(dx) > 8) {
+                        swMoved = true;
+                        wtCard.style.transition = 'none';
+                    } else return;
+                }
+                swLastX = x;
+                if (ev && ev.cancelable) ev.preventDefault();
+                wtCard.style.transform = `translateX(${Math.max(-45, Math.min(45, dx * 0.22))}px)`;
+            }
+            function swEnd() {
+                if (!swActive) return;
+                const moved = swMoved;
+                const dx = swLastX - swX0;
+                swActive = false;
+                swMoved = false;
+                wtCard.style.transition = 'transform .18s ease';
+                wtCard.style.transform = '';
+                if (!moved || Math.abs(dx) < 35 || !wtSlides.length) return;
+
+                lastSwipeAt = Date.now();
+                const dirSign = dx > 0 ? 1 : -1;
+                const nextDir = detectedNextDir || -1;
+                if (dirSign === nextDir) {
+                    if (curStep < wtSlides.length - 1) renderWtStep(curStep + 1);
+                } else {
+                    if (curStep > 0) renderWtStep(curStep - 1);
                 }
             }
 
-            window.addEventListener('click', e => {
-                if (!wt.classList.contains('on')) return;
-                const btn = e.target && e.target.closest && e.target.closest('#wt button');
-                if (!btn) return;
+            window.addEventListener('touchstart', e => {
+                if (!wt.classList.contains('on') || harvesting || allowNativePass || !wt.contains(e.target)) return;
+                e.stopImmediatePropagation();
+                if (e.touches.length === 1) swStart(e.touches[0].clientX, e.touches[0].clientY, e.target);
+            }, { capture: true, passive: true });
 
-                if (btn.id === 'wt-open-off') {
+            window.addEventListener('touchmove', e => {
+                if (!wt.classList.contains('on') || harvesting || allowNativePass || !wt.contains(e.target)) return;
+                e.stopImmediatePropagation();
+                if (swActive && e.touches.length === 1) swMove(e.touches[0].clientX, e.touches[0].clientY, e);
+            }, { capture: true, passive: false });
+
+            window.addEventListener('touchend', e => {
+                if (!wt.classList.contains('on') || harvesting || allowNativePass || !wt.contains(e.target)) return;
+                e.stopImmediatePropagation();
+                swEnd();
+            }, { capture: true, passive: true });
+
+            window.addEventListener('touchcancel', e => {
+                if (!wt.classList.contains('on') || harvesting || allowNativePass) return;
+                swActive = false; swMoved = false; wtCard.style.transform = '';
+            }, { capture: true, passive: true });
+
+            ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(evName => {
+                window.addEventListener(evName, e => {
+                    if (!wt.classList.contains('on') || harvesting || allowNativePass || !wt.contains(e.target)) return;
+                    e.stopImmediatePropagation();
+                    if (e.pointerType === 'touch') return;
+                    if (evName === 'pointerdown') swStart(e.clientX, e.clientY, e.target);
+                    else if (evName === 'pointermove') swMove(e.clientX, e.clientY, e);
+                    else swEnd();
+                }, true);
+            });
+
+            // Обработка кнопок «Далее / Готово», «Пропустить / Назад», «Настроить офлайн-режим» и кликов по шарикам
+            window.addEventListener('click', e => {
+                if (!wt.classList.contains('on') || harvesting || allowNativePass) return;
+                if (!wt.contains(e.target)) return;
+
+                if (Date.now() - lastSwipeAt < 320) {
                     e.preventDefault();
                     e.stopImmediatePropagation();
-                    onOffStep = false;
-                    dismissWalkthroughIfOpen();
-                    openOfflineSheet();
                     return;
                 }
 
-                if (btn.id !== 'wt-next') {
-                    onOffStep = false;
+                const dot = e.target.closest && e.target.closest('#wt-dots i[data-wt-idx]');
+                if (dot) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    renderWtStep(parseInt(dot.getAttribute('data-wt-idx'), 10));
                     return;
                 }
 
-                if (onOffStep) {
-                    onOffStep = false;
-                    setTimeout(() => wt.classList.remove('on'), 0);
-                    return;
-                }
-
-                const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
-                const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
-                if (!isLastOrig) {
-                    requestAnimationFrame(syncTutorialUI);
+                const btn = e.target.closest && e.target.closest('#wt button');
+                if (!btn) {
+                    if (e.target === wt) finishNativeWalkthrough();
                     return;
                 }
 
                 e.preventDefault();
                 e.stopImmediatePropagation();
-                e.stopPropagation();
-                onOffStep = true;
 
-                if (!wtDots.querySelector('.wt-off-dot')) {
-                    const extraDot = document.createElement('i');
-                    extraDot.className = 'wt-off-dot';
-                    wtDots.appendChild(extraDot);
+                if (btn.id === 'wt-open-off') {
+                    finishNativeWalkthrough();
+                    openOfflineSheet();
+                    return;
                 }
-                wtDots.querySelectorAll('i').forEach(d => d.classList.toggle('on', d.classList.contains('wt-off-dot')));
-                wtIc.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg>`;
-                wtT.textContent = tr('Работа без интернета');
-                wtD.innerHTML = `${tr('Нажмите на иконку облака со стрелкой в нижней панели, чтобы вынести иконку редактора на экран «Домой» через Safari / Chrome и скачать AI-модели для работы в самолёте без сети.')}<br><button type="button" id="wt-open-off" style="margin-top:10px;background:#2a2a2c;border:1px solid #444;color:#fff;border-radius:10px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer">${tr('Настроить офлайн-режим')}</button>`;
-                wtNext.textContent = tr('Готово');
+
+                if (btn.id === 'wt-next') {
+                    if (curStep < wtSlides.length - 1) renderWtStep(curStep + 1);
+                    else finishNativeWalkthrough();
+                    return;
+                }
+
+                // Левая кнопка («Пропустить» или «Назад», если в родном туториале она меняла подпись)
+                if (!e.isTrusted || curStep === 0 || skipLabelStep === skipLabel0) {
+                    finishNativeWalkthrough();
+                } else {
+                    renderWtStep(curStep - 1);
+                }
             }, true);
 
-            window.addEventListener('click', () => {
-                if (wt.classList.contains('on') && !onOffStep) requestAnimationFrame(syncTutorialUI);
-            }, false);
-
-            syncTutorialUI();
-            requestAnimationFrame(syncTutorialUI);
+            if (wt.classList.contains('on')) {
+                wasOpen = true;
+                harvestSlidesAndOpen();
+            }
         }
 
         updateNavDot();
