@@ -2510,11 +2510,53 @@
         return s;
     }
 
-// ===================== Общий Ping-Pong FBO для всех GPU пост-эффектов =====================
+    // ===================== Half-Float Ping-Pong FBO, BaseGrade и автовосстановление WebGL =====================
+    function detectHalfFloatType(gl) {
+        if (gl._hfChecked) return gl._hfType;
+        gl._hfChecked = true;
+        gl._hfType = null;
+        try {
+            const hf = gl.getExtension('OES_texture_half_float');
+            const hfLin = gl.getExtension('OES_texture_half_float_linear');
+            if (!hf || !hfLin) return null;
+            gl.getExtension('EXT_color_buffer_half_float');
+            gl.getExtension('WEBGL_color_buffer_float');
+            while (gl.getError() !== gl.NO_ERROR) {}
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, hf.HALF_FLOAT_OES, null);
+            const fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            let ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            if (ok) {
+                gl.viewport(0, 0, 4, 4);
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                ok = gl.getError() === gl.NO_ERROR;
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            gl.deleteFramebuffer(fbo);
+            gl.deleteTexture(tex);
+            if (ok) gl._hfType = hf.HALF_FLOAT_OES;
+        } catch (e) {
+            try { gl.bindFramebuffer(gl.FRAMEBUFFER, null); } catch (_) {}
+        }
+        return gl._hfType;
+    }
+
     function getPostChain(canvas) {
         if (canvas._postChain !== undefined) return canvas._postChain;
         const gl = canvas._ && canvas._.gl;
         if (!gl) return (canvas._postChain = null);
+        // Для основного холста и экспорта используем 16-bit Half-Float FBO (убирает постеризацию между проходами)
+        const hfType = canvas._isThumb ? null : detectHalfFloatType(gl);
+        const texType = hfType || gl.UNSIGNED_BYTE;
 
         function makeTarget(w, h) {
             const tex = gl.createTexture();
@@ -2523,7 +2565,7 @@
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, texType, null);
             const fbo = gl.createFramebuffer();
             gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -2531,7 +2573,7 @@
             return { tex, fbo, w, h };
         }
 
-        const C = { w: 0, h: 0, a: null, b: null };
+        const C = { w: 0, h: 0, a: null, b: null, isHalfFloat: !!hfType };
         C.ensure = function (w, h, needTwo) {
             if (C.w !== w || C.h !== h) { C.release(); C.w = w; C.h = h; }
             if (!C.a) C.a = makeTarget(w, h);
@@ -2544,7 +2586,6 @@
         return (canvas._postChain = C);
     }
 
-    // Направляет финальный блит glfx.update() сразу в FBO без лишнего чтения с экрана
     function glfxUpdateTo(canvas, targetFbo) {
         if (!targetFbo) { canvas.update(); return; }
         const gl = canvas._ && canvas._.gl;
@@ -2578,7 +2619,8 @@
     function runPostChain(canvas, passes) {
         if (!passes.length) { canvas.update(); return; }
         const gl = canvas._ && canvas._.gl;
-        const dw = gl && gl.drawingBufferWidth, dh = gl && gl.drawingBufferHeight;
+        if (!gl || (gl.isContextLost && gl.isContextLost())) return;
+        const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
         const chain = getPostChain(canvas);
         if (!chain || !dw || !dh) { canvas.update(); return; }
 
@@ -2588,12 +2630,11 @@
         let src = chain.a, dst = chain.b;
         for (let i = 0; i < passes.length; i++) {
             const isLast = i === passes.length - 1;
-            passes[i](src.tex, isLast ? null : dst.fbo);
+            passes[i](src.tex, isLast ? null : dst.fbo, chain.isHalfFloat);
             if (!isLast) { const tmp = src; src = dst; dst = tmp; }
         }
     }
 
-    // Резервный запуск одиночного пост-прохода, если функцию вызвали вне applyFiltersToCanvas
     function runStandalonePass(canvas, fn) {
         const gl = canvas._ && canvas._.gl;
         const dw = gl && gl.drawingBufferWidth, dh = gl && gl.drawingBufferHeight;
@@ -2604,13 +2645,13 @@
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, chain.a.tex);
         gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
-        fn(chain.a.tex, null);
+        fn(chain.a.tex, null, chain.isHalfFloat);
     }
 
     function releaseCanvasGpuTemp(canvas, fullDispose) {
         if (!canvas) return;
         if (canvas._postChain) { try { canvas._postChain.release(); } catch (e) {} if (fullDispose) canvas._postChain = null; }
-        ['_bloomRenderer', '_halRenderer', '_hslRenderer', '_flashRenderer', '_fxRenderer'].forEach(k => {
+        ['_baseRenderer', '_bloomRenderer', '_halRenderer', '_hslRenderer', '_flashRenderer', '_fxRenderer'].forEach(k => {
             const r = canvas[k];
             if (!r) return;
             try {
@@ -2620,6 +2661,329 @@
             if (fullDispose) canvas[k] = null;
         });
     }
+
+    // Точный натуральный кубический сплайн из glfx.js (Float64) для склейки всех кривых в единый 16-битный LUT
+    function glfxSpline64(points) {
+        const n = points.length;
+        const xa = new Float64Array(n), ya = new Float64Array(n), u = new Float64Array(n), y2 = new Float64Array(n);
+        for (let i = 0; i < n; i++) { xa[i] = points[i][0]; ya[i] = points[i][1]; }
+        for (let i = 1; i < n - 1; i++) {
+            const wx = xa[i + 1] - xa[i - 1];
+            const sig = (xa[i] - xa[i - 1]) / wx;
+            const p = sig * y2[i - 1] + 2;
+            y2[i] = (sig - 1) / p;
+            const ddydx = (ya[i + 1] - ya[i]) / (xa[i + 1] - xa[i]) - (ya[i] - ya[i - 1]) / (xa[i] - xa[i - 1]);
+            u[i] = (6 * ddydx / wx - sig * u[i - 1]) / p;
+        }
+        for (let i = n - 2; i >= 0; i--) y2[i] = y2[i] * y2[i + 1] + u[i];
+        return function (x) {
+            let klo = 0, khi = n - 1;
+            while (khi - klo > 1) { const k = (khi + klo) >> 1; if (xa[k] > x) khi = k; else klo = k; }
+            const h = xa[khi] - xa[klo];
+            if (h <= 0) return ya[klo];
+            const a = (xa[khi] - x) / h, b = (x - xa[klo]) / h;
+            const v = a * ya[klo] + b * ya[khi] + ((a * a * a - a) * y2[klo] + (b * b * b - b) * y2[khi]) * (h * h) / 6;
+            return v < 0 ? 0 : v > 1 ? 1 : v;
+        };
+    }
+
+    let _bgLutKey = '', _bgLutBytes = null;
+    function buildBaseCurveLut(wbT, wbN, colorCurves, dynCurves, tonePts) {
+        const key = JSON.stringify([wbT, wbN, colorCurves || null, dynCurves || null, tonePts ? [tonePts[1], tonePts[4], tonePts[8], tonePts[12], tonePts[15]] : null]);
+        if (_bgLutBytes && _bgLutKey === key) return _bgLutBytes;
+
+        const stagesR = [], stagesG = [], stagesB = [];
+        if (wbT !== 0 || wbN !== 0) {
+            const wbX = [0, 0.25, 0.5, 0.75, 1];
+            const wbCurve = e => wbX.map(x => [x, Math.pow(x, Math.pow(2, e))]);
+            stagesR.push(glfxSpline64(wbCurve(-0.45 * wbT - 0.15 * wbN)));
+            stagesG.push(glfxSpline64(wbCurve(-0.08 * wbT + 0.45 * wbN)));
+            stagesB.push(glfxSpline64(wbCurve( 0.45 * wbT - 0.15 * wbN)));
+        }
+        if (colorCurves) {
+            stagesR.push(glfxSpline64(colorCurves.red));
+            stagesG.push(glfxSpline64(colorCurves.green));
+            stagesB.push(glfxSpline64(colorCurves.blue));
+        }
+        if (dynCurves) {
+            stagesR.push(glfxSpline64(dynCurves[0]));
+            stagesG.push(glfxSpline64(dynCurves[1]));
+            stagesB.push(glfxSpline64(dynCurves[2]));
+        }
+        if (tonePts) {
+            const st = glfxSpline64(tonePts);
+            stagesR.push(st); stagesG.push(st); stagesB.push(st);
+        }
+
+        const data = new Uint8Array(1024 * 2 * 4);
+        const row1Off = 1024 * 4;
+        for (let i = 0; i < 1024; i++) {
+            const x = i / 1023;
+            let vr = x, vg = x, vb = x;
+            for (let s = 0; s < stagesR.length; s++) { vr = stagesR[s](vr); vg = stagesG[s](vg); vb = stagesB[s](vb); }
+            const r16 = Math.round(vr * 65535), g16 = Math.round(vg * 65535), b16 = Math.round(vb * 65535);
+            const o0 = i * 4, o1 = row1Off + o0;
+            data[o0] = (r16 >> 8) & 255; data[o0 + 1] = (g16 >> 8) & 255; data[o0 + 2] = (b16 >> 8) & 255; data[o0 + 3] = 255;
+            data[o1] = r16 & 255;        data[o1 + 1] = g16 & 255;        data[o1 + 2] = b16 & 255;        data[o1 + 3] = 255;
+        }
+        data._k = key;
+        _bgLutKey = key;
+        return (_bgLutBytes = data);
+    }
+
+    const BASE_GRADE_FS = `
+        uniform sampler2D tex;
+        uniform sampler2D uCurveLut;
+        uniform float uUseLut;
+        uniform float uDehazeSat;
+        uniform float uDuoMix;
+        uniform vec3 uDuoShadow;
+        uniform vec3 uDuoHigh;
+        uniform vec2 uBC;
+        uniform vec2 uHS;
+        uniform float uVib;
+        uniform float uSepia;
+        uniform float uNoise;
+        uniform float uVig;
+        uniform float uDither;
+
+        float unpackLutCh(float uCoord, vec3 mask){
+            vec3 hi = texture2D(uCurveLut, vec2(uCoord, 0.25)).rgb;
+            vec3 lo = texture2D(uCurveLut, vec2(uCoord, 0.75)).rgb;
+            return dot(hi * 256.0 + lo, mask) * 0.0038910506;
+        }
+        float evalLutCh(float v, vec3 mask){
+            float pos = clamp(v, 0.0, 1.0) * 1023.0;
+            float i0 = floor(pos);
+            float f = pos - i0;
+            float u0 = (i0 + 0.5) / 1024.0;
+            float u1 = (min(i0 + 1.0, 1023.0) + 0.5) / 1024.0;
+            return mix(unpackLutCh(u0, mask), unpackLutCh(u1, mask), f);
+        }
+        vec3 glfxHueSat(vec3 c, float hue, float sat){
+            if (hue != 0.0) {
+                float ang = hue * 3.14159265;
+                float s = sin(ang), cs = cos(ang);
+                vec3 w = (vec3(2.0 * cs, -1.7320508 * s - cs, 1.7320508 * s - cs) + 1.0) / 3.0;
+                c = vec3(dot(c, w.xyz), dot(c, w.zxy), dot(c, w.yzx));
+            }
+            if (sat != 0.0) {
+                float avg = (c.r + c.g + c.b) / 3.0;
+                if (sat > 0.0) c += (avg - c) * (1.0 - 1.0 / (1.001 - min(sat, 1.0)));
+                else c += (avg - c) * (-sat);
+            }
+            return c;
+        }
+        void main(){
+            vec3 col = texture2D(tex, uv).rgb;
+            if (uUseLut > 0.5) {
+                col = vec3(
+                    evalLutCh(col.r, vec3(1.0, 0.0, 0.0)),
+                    evalLutCh(col.g, vec3(0.0, 1.0, 0.0)),
+                    evalLutCh(col.b, vec3(0.0, 0.0, 1.0))
+                );
+            }
+            if (uDehazeSat != 0.0) col = clamp(glfxHueSat(col, 0.0, uDehazeSat), 0.0, 1.0);
+            if (uDuoMix > 0.0) {
+                col = clamp(glfxHueSat(col, 0.0, -uDuoMix), 0.0, 1.0);
+                col = mix(uDuoShadow, uDuoHigh, col);
+            }
+            if (uBC.x != 0.0 || uBC.y != 0.0) {
+                col += uBC.x;
+                if (uBC.y > 0.0) col = (col - 0.5) / (1.0 - min(uBC.y, 0.999)) + 0.5;
+                else col = (col - 0.5) * (1.0 + uBC.y) + 0.5;
+                col = clamp(col, 0.0, 1.0);
+            }
+            if (uHS.x != 0.0 || uHS.y != 0.0) col = clamp(glfxHueSat(col, uHS.x, uHS.y), 0.0, 1.0);
+            if (uVib != 0.0) {
+                float avg = (col.r + col.g + col.b) / 3.0;
+                float mx = max(col.r, max(col.g, col.b));
+                col = clamp(mix(col, vec3(mx), (mx - avg) * (-uVib * 3.0)), 0.0, 1.0);
+            }
+            if (uSepia > 0.0) {
+                float r = col.r, g = col.g, b = col.b, a = uSepia;
+                col.r = min(1.0, r * (1.0 - 0.607 * a) + g * (0.769 * a) + b * (0.189 * a));
+                col.g = min(1.0, r * (0.349 * a) + g * (1.0 - 0.314 * a) + b * (0.168 * a));
+                col.b = min(1.0, r * (0.272 * a) + g * (0.534 * a) + b * (1.0 - 0.869 * a));
+            }
+            if (uNoise > 0.0) {
+                float rnd = fract(sin(dot(uv, vec2(12.9898, 78.233))) * 43758.5453);
+                col = clamp(col + (rnd - 0.5) * uNoise, 0.0, 1.0);
+            }
+            if (uVig > 0.0) {
+                float d = distance(uv, vec2(0.5, 0.5));
+                col *= smoothstep(0.8, 0.3995, d * (1.0 - uVig * 0.3));
+            }
+            if (uDither > 0.0) {
+                float h1 = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+                float h2 = fract(sin(dot(gl_FragCoord.xy + vec2(7.13, 3.71), vec2(12.9898, 78.233))) * 43758.5453);
+                col += (h1 - h2) * uDither;
+            }
+            gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+        }`;
+
+    function createBaseGradeRenderer(canvas) {
+        const gl = canvas._ && canvas._.gl;
+        if (!gl) return null;
+        function compile(type, srcText) {
+            const sh = gl.createShader(type); gl.shaderSource(sh, srcText); gl.compileShader(sh);
+            if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('baseGrade shader: ' + gl.getShaderInfoLog(sh));
+            return sh;
+        }
+        const prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, BLOOM_VS));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, BLOOM_FS_HEAD + BASE_GRADE_FS));
+        gl.bindAttribLocation(prog, 0, 'p');
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('baseGrade link: ' + gl.getProgramInfoLog(prog));
+        const names = ['tex', 'uCurveLut', 'uUseLut', 'uDehazeSat', 'uDuoMix', 'uDuoShadow', 'uDuoHigh', 'uBC', 'uHS', 'uVib', 'uSepia', 'uNoise', 'uVig', 'uDither'];
+        const u = {}; names.forEach(n => { u[n] = gl.getUniformLocation(prog, n); });
+
+        const quad = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+        const lutTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, lutTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(1024 * 2 * 4));
+        gl.bindTexture(gl.TEXTURE_2D, null);
+
+        const R = { lutKey: '' };
+        R.render = function (P, srcTex, dstFbo, isHalfFloat) {
+            const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
+            if (!dw || !dh || !srcTex) return;
+            gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
+            gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, srcTex);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, lutTex);
+            if (P.lutBytes && R.lutKey !== P.lutBytes._k) {
+                const pf = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, P.lutBytes);
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, pf);
+                R.lutKey = P.lutBytes._k;
+            }
+
+            gl.useProgram(prog);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo || null);
+            gl.viewport(0, 0, dw, dh);
+            gl.uniform1i(u.tex, 0);
+            gl.uniform1i(u.uCurveLut, 1);
+            gl.uniform1f(u.uUseLut, P.lutBytes ? 1 : 0);
+            gl.uniform1f(u.uDehazeSat, P.dehazeSat);
+            gl.uniform1f(u.uDuoMix, P.duoMix);
+            gl.uniform3f(u.uDuoShadow, P.duoS[0], P.duoS[1], P.duoS[2]);
+            gl.uniform3f(u.uDuoHigh, P.duoH[0], P.duoH[1], P.duoH[2]);
+            gl.uniform2f(u.uBC, P.b, P.c);
+            gl.uniform2f(u.uHS, P.hue, P.sat);
+            gl.uniform1f(u.uVib, P.vib);
+            gl.uniform1f(u.uSepia, P.sepia);
+            gl.uniform1f(u.uNoise, P.noise);
+            gl.uniform1f(u.uVig, P.vig);
+            gl.uniform1f(u.uDither, (!dstFbo || !isHalfFloat) ? (1 / 255) : 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null);
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, dw, dh);
+        };
+        R.dispose = function () { gl.deleteTexture(lutTex); gl.deleteProgram(prog); gl.deleteBuffer(quad); };
+        return R;
+    }
+
+    function applyBaseGrade(canvas, P, srcTex, dstFbo, isHalfFloat) {
+        let r = canvas._baseRenderer;
+        if (r === undefined) {
+            try { r = createBaseGradeRenderer(canvas); } catch (e) { console.warn('BaseGrade unavailable:', e); r = null; }
+            canvas._baseRenderer = r;
+        }
+        if (!r) return;
+        try {
+            if (srcTex) r.render(P, srcTex, dstFbo, isHalfFloat);
+            else runStandalonePass(canvas, (s, d, hf) => r.render(P, s, d, hf));
+        } catch (e) { console.warn('BaseGrade failed:', e); }
+    }
+
+    // Защита от потери WebGL-контекста на телефонах (сворачивание Telegram / нехватка VRAM в PWA)
+    function bindGlCanvasEvents(cv) {
+        if (!cv || cv._ctxGuardBound) return;
+        cv._ctxGuardBound = true;
+        cv.addEventListener('webglcontextlost', e => {
+            e.preventDefault();
+            if (typeof _filterRaf !== 'undefined' && _filterRaf) { cancelAnimationFrame(_filterRaf); _filterRaf = 0; }
+            fxTexture = null;
+            cv._postChain = undefined;
+            ['_baseRenderer', '_bloomRenderer', '_halRenderer', '_hslRenderer', '_flashRenderer', '_fxRenderer'].forEach(k => { cv[k] = undefined; });
+        }, false);
+        cv.addEventListener('webglcontextrestored', () => {
+            rebuildMainGlCanvas();
+        }, false);
+    }
+
+    function rebuildMainGlCanvas() {
+        if (!glCanvas) return;
+        const gl = glCanvas._ && glCanvas._.gl;
+        fxTexture = null;
+        let reused = false;
+        if (gl && !gl.isContextLost()) {
+            try {
+                gl._hfChecked = false;
+                glCanvas._postChain = undefined;
+                ['_baseRenderer', '_bloomRenderer', '_halRenderer', '_hslRenderer', '_flashRenderer', '_fxRenderer'].forEach(k => { glCanvas[k] = undefined; });
+                glCanvas._ = { gl, isInitialized: false, texture: null, spareTexture: null, flippedShader: null };
+                delete gl.shaderCache;
+                if (previewImg.src && (previewImg.naturalWidth || previewImg.width)) {
+                    fxTexture = glCanvas.texture(previewImg);
+                }
+                reused = true;
+            } catch (e) { reused = false; }
+        }
+        if (!reused) {
+            try {
+                const next = fx.canvas();
+                next.id = 'glfx-canvas';
+                next.style.display = glCanvas.style.display;
+                bindGlCanvasEvents(next);
+                glCanvas.replaceWith(next);
+                glCanvas = next;
+                if (previewImg.src && (previewImg.naturalWidth || previewImg.width)) {
+                    fxTexture = glCanvas.texture(previewImg);
+                }
+            } catch (e) { console.warn('WebGL rebuild failed:', e); return; }
+        }
+        if (fxTexture && !cropperInstance) {
+            if (typeof isDBActive !== 'undefined' && isDBActive && dbPrevCanvas.width > 1) dbRefresh();
+            else updatePhotoFilterNow();
+        }
+    }
+
+    bindGlCanvasEvents(glCanvas);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible' || !glCanvas) return;
+        const gl = glCanvas._ && glCanvas._.gl;
+        if (gl && gl.isContextLost()) {
+            setTimeout(() => {
+                const g2 = glCanvas && glCanvas._ && glCanvas._.gl;
+                if (g2 && g2.isContextLost()) rebuildMainGlCanvas();
+            }, 350);
+            return;
+        }
+        if (previewImg.src && (previewImg.naturalWidth || previewImg.width) && !fxTexture && !cropperInstance) {
+            rebuildMainGlCanvas();
+        } else if (fxTexture && !cropperInstance) {
+            updatePhotoFilter();
+        }
+    });
 
     function createBloomRenderer(canvas) {
         const gl = canvas._ && canvas._.gl;
@@ -3183,20 +3547,56 @@
         uniform vec4 uDepth;
         uniform sampler2D uSeg; uniform sampler2D uDepth16; uniform vec2 uSegRes; uniform float uSegOn;
 
-        // Распаковка 16-битной глубины без переполнения даже в mediump (255 / 65535 == 1 / 257) и точная билинейная интерполяция
         float unpackD16(vec2 p){
             vec4 t = texture2D(uDepth16, p);
             return (t.r * 256.0 + t.a) * 0.0038910506;
         }
-        float sampleDepth16(vec2 p, vec2 sz){
-            vec2 x = p * sz - 0.5;
-            vec2 i = floor(x), f = x - i;
-            vec2 p00 = (i + 0.5) / sz, px = 1.0 / sz;
+        // Joint Bilateral Upsample: притягивает 512px-маску и глубину к полноразмерным контурам 2K-фото на границах
+        vec4 sampleSegJBU(vec2 p, vec2 sz, vec3 refRgb){
+            vec2 pos = p * sz - 0.5;
+            vec2 i0 = floor(pos), f = pos - i0;
+            vec2 px = 1.0 / sz, p00 = (i0 + 0.5) * px;
+            vec4 s00 = texture2D(uSeg, p00);
+            vec4 s10 = texture2D(uSeg, p00 + vec2(px.x, 0.0));
+            vec4 s01 = texture2D(uSeg, p00 + vec2(0.0, px.y));
+            vec4 s11 = texture2D(uSeg, p00 + px);
+            float mn = min(min(s00.r, s10.r), min(s01.r, s11.r));
+            float mx = max(max(s00.r, s10.r), max(s01.r, s11.r));
+            if (mx - mn < 0.02) return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+            vec3 d00 = texture2D(tex, p00).rgb - refRgb;
+            vec3 d10 = texture2D(tex, p00 + vec2(px.x, 0.0)).rgb - refRgb;
+            vec3 d01 = texture2D(tex, p00 + vec2(0.0, px.y)).rgb - refRgb;
+            vec3 d11 = texture2D(tex, p00 + px).rgb - refRgb;
+            float w00 = (1.0 - f.x) * (1.0 - f.y) * exp(-dot(d00, d00) * 30.0);
+            float w10 = f.x         * (1.0 - f.y) * exp(-dot(d10, d10) * 30.0);
+            float w01 = (1.0 - f.x) * f.y         * exp(-dot(d01, d01) * 30.0);
+            float w11 = f.x         * f.y         * exp(-dot(d11, d11) * 30.0);
+            float ws = w00 + w10 + w01 + w11;
+            if (ws < 1e-4) return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+            return (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / ws;
+        }
+        float sampleDepth16JBU(vec2 p, vec2 sz, vec3 refRgb){
+            vec2 pos = p * sz - 0.5;
+            vec2 i0 = floor(pos), f = pos - i0;
+            vec2 px = 1.0 / sz, p00 = (i0 + 0.5) * px;
             float d00 = unpackD16(p00);
             float d10 = unpackD16(p00 + vec2(px.x, 0.0));
             float d01 = unpackD16(p00 + vec2(0.0, px.y));
             float d11 = unpackD16(p00 + px);
-            return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+            float mn = min(min(d00, d10), min(d01, d11));
+            float mx = max(max(d00, d10), max(d01, d11));
+            if (mx - mn < 0.015) return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+            vec3 c00 = texture2D(tex, p00).rgb - refRgb;
+            vec3 c10 = texture2D(tex, p00 + vec2(px.x, 0.0)).rgb - refRgb;
+            vec3 c01 = texture2D(tex, p00 + vec2(0.0, px.y)).rgb - refRgb;
+            vec3 c11 = texture2D(tex, p00 + px).rgb - refRgb;
+            float w00 = (1.0 - f.x) * (1.0 - f.y) * exp(-dot(c00, c00) * 26.0);
+            float w10 = f.x         * (1.0 - f.y) * exp(-dot(c10, c10) * 26.0);
+            float w01 = (1.0 - f.x) * f.y         * exp(-dot(c01, c01) * 26.0);
+            float w11 = f.x         * f.y         * exp(-dot(c11, c11) * 26.0);
+            float ws = w00 + w10 + w01 + w11;
+            if (ws < 1e-4) return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+            return (d00 * w00 + d10 * w10 + d01 * w01 + d11 * w11) / ws;
         }
 
         void main(){
@@ -3211,17 +3611,16 @@
             float hot = 1.0 / (1.0 + dot(d2, d2) * uTune1.w);
 
             float ell = 1.0 - smoothstep(0.35, 1.05, length(d2 / uTune3.zw));
-            vec4 sg = segF > 0.5 ? texture2D(uSeg, uv) : vec4(ell, ell * 0.65, 0.0, 0.0);
+            vec4 sg = segF > 0.5 ? sampleSegJBU(uv, uSegRes, c) : vec4(ell, ell * 0.65, 0.0, 0.0);
             float subj = sg.r;
             float skin = sg.g;
             float hair = sg.b;
 
-            float s = segF > 0.5 ? clamp(sampleDepth16(uv, uSegRes) * 1.5, 0.0, 1.5) : ell;
+            float s = segF > 0.5 ? clamp(sampleDepth16JBU(uv, uSegRes, c) * 1.5, 0.0, 1.5) : ell;
             float zr = (1.0 + uDepth.x) / (s + uDepth.x);
             float lightD = clamp(1.0 / (zr * zr), 0.0, 1.3);
             float cover = mix(0.4, 1.0, hot);
 
-            // Мягкая полутень от вспышки (6 выборок): радиус растёт с расстоянием до стены и гаснет на открытом небе
             float gap = clamp(1.0 - s, 0.0, 1.0);
             vec2 sOff = vec2(0.018 / aspect, -0.042) * gap;
             vec2 pen = vec2(1.0 / aspect, 1.0) * (0.003 + 0.022 * gap) * gap;
@@ -3253,7 +3652,6 @@
             c *= 1.0 - uTune3.x * kk * (1.0 - max(subj, fpv * 0.85));
             c *= 1.0 + 0.15 * fpOnly * min(k, 1.0);
 
-            // Защита светлой одежды от пересвета и прицельный тёплый блик вспышки по коже без высветления волос
             float lm0 = dot(c, vec3(0.2126, 0.7152, 0.0722));
             float clothGuard = 1.0 - smoothstep(0.55, 0.92, lm0) * clamp(subj - skin, 0.0, 1.0) * 0.65;
             c *= 1.0 + uTune3.y * kk * subj * 0.55 * hairKeep * clothGuard;
@@ -3454,84 +3852,68 @@
         const maxFlash = FLASH_UI_MAX / FLASH_BASE_UNIT;
         const baseFlash = Math.max(0, Math.min(maxFlash, baseSettings.flashStrength || 0));
         const userFlash = Math.max(0, Math.min(maxFlash, settingsToApply.flashStrength || 0));
-        // Ленивый вызов нейросетей: глубина и сегментация не стартуют, пока реально не активна вспышка
-        const needToolTune = userFlash > 0 || (!baseSettings.flashTuning && baseFlash > 0);
+        const needToolTune = !targetCanvas._isThumb && (userFlash > 0 || (!baseSettings.flashTuning && baseFlash > 0));
         const toolTune = (needToolTune && window.subjectAim) ? window.subjectAim.toolTuning() : null;
 
-        const colorCurves = baseSettings.curves;
+        // В glfx остаются только пространственные свёртки на полном динамическом диапазоне
         targetCanvas.draw(texture);
-
-        const wbT = Math.max(-1, Math.min(1, (baseSettings.wbTemp || 0) + (settingsToApply.wbTemp || 0)));
-        const wbN = Math.max(-1, Math.min(1, (baseSettings.wbTint || 0) + (settingsToApply.wbTint || 0)));
-        if (wbT !== 0 || wbN !== 0) {
-            const wbX = [0, 0.25, 0.5, 0.75, 1];
-            const wbCurve = e => wbX.map(x => [x, Math.pow(x, Math.pow(2, e))]);
-            targetCanvas.curves(
-                wbCurve(-0.45 * wbT - 0.15 * wbN),
-                wbCurve(-0.08 * wbT + 0.45 * wbN),
-                wbCurve( 0.45 * wbT - 0.15 * wbN)
-            );
-        }
-
         if (denoiseVal > 0) targetCanvas.denoise(denoiseVal * 50);
         if (blur > 0) targetCanvas.triangleBlur(blur * 30);
-        if (colorCurves) targetCanvas.curves(colorCurves.red, colorCurves.green, colorCurves.blue);
-
-        if (temp !== 0 || tnt !== 0 || hl !== 0 || sh !== 0 || fd > 0) {
-            let r = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
-            let g = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
-            let bC = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
-
-            const fadeOffset = fd * 0.4;
-            r[0][1] = fadeOffset; g[0][1] = fadeOffset; bC[0][1] = fadeOffset;
-
-            const shadowOffset = sh * 0.2;
-            r[1][1] += shadowOffset; g[1][1] += shadowOffset; bC[1][1] += shadowOffset;
-
-            const highOffset = hl * 0.2;
-            r[3][1] += highOffset; g[3][1] += highOffset; bC[3][1] += highOffset;
-
-            const tempOffset = temp * 0.15;
-            r[2][1] += tempOffset; r[3][1] += tempOffset * 0.5; r[1][1] += tempOffset * 0.5;
-            bC[2][1] -= tempOffset; bC[3][1] -= tempOffset * 0.5; bC[1][1] -= tempOffset * 0.5;
-
-            const tintOffset = tnt * 0.15;
-            g[2][1] -= tintOffset; g[3][1] -= tintOffset * 0.5; g[1][1] -= tintOffset * 0.5;
-            r[2][1] += tintOffset * 0.5; bC[2][1] += tintOffset * 0.5;
-
-            const clamp = v => Math.max(0, Math.min(1, v));
-            [r, g, bC].forEach(curve => { curve.forEach(pt => pt[1] = clamp(pt[1])); });
-            targetCanvas.curves(r, g, bC);
-        }
-
-        const tone = toneSettings(baseSettings, settingsToApply);
-        if (TONE_KEYS.some(k => tone[k] !== 0)) {
-            const tp = toneCurvePoints(tone);
-            targetCanvas.curves(tp, tp, tp);
-            if (tone.dehaze !== 0) targetCanvas.hueSaturation(0, tone.dehaze * 0.3);
-        }
-
-        const duo = baseSettings.duotone;
-        if (duo) {
-            targetCanvas.hueSaturation(0, -(duo.mix === undefined ? 1 : duo.mix));
-            const duoCh = i => [[0, duo.shadow[i]], [0.5, (duo.shadow[i] + duo.high[i]) / 2], [1, duo.high[i]]];
-            targetCanvas.curves(duoCh(0), duoCh(1), duoCh(2));
-        }
-
-        targetCanvas.brightnessContrast(b, c).hueSaturation(hue, sat).vibrance(vib);
-        if (sepia > 0) targetCanvas.sepia(sepia);
         if (clar > 0) targetCanvas.unsharpMask(20, clar * 2.5);
-
         const tex = Math.max(-1, Math.min(1, (baseSettings.texture || 0) + (settingsToApply.texture || 0)));
         if (tex > 0) targetCanvas.unsharpMask(6, tex * 2);
         else if (tex < 0) targetCanvas.triangleBlur(-tex * 4);
-
         if (sharp > 0) targetCanvas.unsharpMask(sharp * 5, 2);
-        if (noise > 0) targetCanvas.noise(noise * 0.3);
-        if (vig > 0) targetCanvas.vignette(0.5, 0.5 - (vig * 0.3));
 
-        // Собираем все активные пост-эффекты в единую цепочку Ping-Pong FBO без copyTexSubImage2D
+        // Все кривые и базовая цветокоррекция объединяются в один 32-битный float-проход BaseGrade
+        const wbT = Math.max(-1, Math.min(1, (baseSettings.wbTemp || 0) + (settingsToApply.wbTemp || 0)));
+        const wbN = Math.max(-1, Math.min(1, (baseSettings.wbTint || 0) + (settingsToApply.wbTint || 0)));
+        const colorCurves = baseSettings.curves;
+
+        let dynCurves = null;
+        if (temp !== 0 || tnt !== 0 || hl !== 0 || sh !== 0 || fd > 0) {
+            const r = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
+            const g = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
+            const bC = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
+            const fadeOffset = fd * 0.4;
+            r[0][1] = fadeOffset; g[0][1] = fadeOffset; bC[0][1] = fadeOffset;
+            const shadowOffset = sh * 0.2;
+            r[1][1] += shadowOffset; g[1][1] += shadowOffset; bC[1][1] += shadowOffset;
+            const highOffset = hl * 0.2;
+            r[3][1] += highOffset; g[3][1] += highOffset; bC[3][1] += highOffset;
+            const tempOffset = temp * 0.15;
+            r[2][1] += tempOffset; r[3][1] += tempOffset * 0.5; r[1][1] += tempOffset * 0.5;
+            bC[2][1] -= tempOffset; bC[3][1] -= tempOffset * 0.5; bC[1][1] -= tempOffset * 0.5;
+            const tintOffset = tnt * 0.15;
+            g[2][1] -= tintOffset; g[3][1] -= tintOffset * 0.5; g[1][1] -= tintOffset * 0.5;
+            r[2][1] += tintOffset * 0.5; bC[2][1] += tintOffset * 0.5;
+            const clamp01 = v => Math.max(0, Math.min(1, v));
+            [r, g, bC].forEach(curve => { curve.forEach(pt => { pt[1] = clamp01(pt[1]); }); });
+            dynCurves = [r, g, bC];
+        }
+
+        const tone = toneSettings(baseSettings, settingsToApply);
+        const hasTone = TONE_KEYS.some(k => tone[k] !== 0);
+        const tonePts = hasTone ? toneCurvePoints(tone) : null;
+        const needCurveLut = wbT !== 0 || wbN !== 0 || !!colorCurves || !!dynCurves || hasTone;
+        const lutBytes = needCurveLut ? buildBaseCurveLut(wbT, wbN, colorCurves, dynCurves, tonePts) : null;
+
+        const duo = baseSettings.duotone;
+        const duoMix = duo ? (duo.mix === undefined ? 1 : duo.mix) : 0;
+        const dehazeSat = tone.dehaze !== 0 ? tone.dehaze * 0.3 : 0;
+        const noiseAmt = noise > 0 ? noise * 0.3 : 0;
+
         const passes = [];
+        if (lutBytes || dehazeSat !== 0 || duoMix > 0 || b !== 0 || c !== 0 || hue !== 0 || sat !== 0 || vib !== 0 || sepia > 0 || noiseAmt > 0 || vig > 0) {
+            const bgParams = {
+                lutBytes, dehazeSat, duoMix,
+                duoS: duo ? duo.shadow : [0, 0, 0],
+                duoH: duo ? duo.high : [1, 1, 1],
+                b, c, hue, sat, vib, sepia, noise: noiseAmt, vig
+            };
+            passes.push((src, dst, hf) => applyBaseGrade(targetCanvas, bgParams, src, dst, hf));
+        }
+
         const hslVals = hslCollect(baseSettings, settingsToApply);
         if (hslVals) passes.push((src, dst) => applyHsl(targetCanvas, hslVals, baseSettings.hslTuning, src, dst));
 
@@ -3568,6 +3950,8 @@
     function updatePhotoFilterNow() {
         if (_filterRaf) { cancelAnimationFrame(_filterRaf); _filterRaf = 0; }
         if (!fxTexture) return;
+        const gl = glCanvas && glCanvas._ && glCanvas._.gl;
+        if (gl && gl.isContextLost && gl.isContextLost()) return;
         if (isHolding) {
             glCanvas.draw(fxTexture).update();
             return;
@@ -4111,29 +4495,172 @@
     }
 
     document.getElementById('btn-cancel-crop').onclick = closeCropper;
-    // Управление временными blob-ссылками без утечек памяти и тяжёлых Base64-строк
+    // Ревизии изображения (для Undo/Redo кропа и кистей без обхода Premium) + ступенчатый ресайз без муара
     let originalImage = new Image();
     let uploadedOriginalSrc = null;
     let croppedOriginalUrl = null;
     let previewBlobUrl = null;
     let _imgSession = 0;
 
+    const imgRevs = new Map(); // rev -> { rev, fullUrl, prevUrl, paidBrushes: { dodgeburn, fog } }
+    let _nextImgRev = 0, baseImgRev = 0, curImgRev = 0, _revLoadToken = 0, _internalImgLoad = false;
+
     function revokeUrl(u) { if (u && u.startsWith('blob:')) { try { URL.revokeObjectURL(u); } catch (e) {} } }
+
+    function curPaidBrushes() {
+        const entry = imgRevs.get(curImgRev);
+        return (entry && entry.paidBrushes) ? entry.paidBrushes : {};
+    }
+    function syncPaidBrushSettings() {
+        const pb = curPaidBrushes();
+        currentSettings.dodgeburn = pb.dodgeburn ? 1 : 0;
+        currentSettings.fog = pb.fog ? 1 : 0;
+    }
+
+    function registerImgRev(fullUrl, prevUrl, paidBrushes) {
+        const rev = ++_nextImgRev;
+        imgRevs.set(rev, { rev, fullUrl, prevUrl, paidBrushes: { ...(paidBrushes || {}) } });
+        curImgRev = rev;
+        syncPaidBrushSettings();
+        gcImgRevs();
+        return rev;
+    }
+
+    function clearAllImgRevs() {
+        const seen = new Set();
+        imgRevs.forEach(e => {
+            if (e.fullUrl && !seen.has(e.fullUrl)) { seen.add(e.fullUrl); revokeUrl(e.fullUrl); }
+            if (e.prevUrl && !seen.has(e.prevUrl)) { seen.add(e.prevUrl); revokeUrl(e.prevUrl); }
+        });
+        imgRevs.clear();
+        baseImgRev = curImgRev = 0;
+    }
+
+    function gcImgRevs() {
+        if (imgRevs.size <= 10) return;
+        const keep = new Set([baseImgRev, curImgRev]);
+        const collectFrom = arr => {
+            if (typeof arr === 'undefined' || !Array.isArray(arr)) return;
+            arr.forEach(s => { try { const o = JSON.parse(s); if (o && o.ir) keep.add(o.ir); } catch (_) {} });
+        };
+        collectFrom(typeof undoStack !== 'undefined' ? undoStack : null);
+        collectFrom(typeof redoStack !== 'undefined' ? redoStack : null);
+
+        // Ограничиваем максимум 10 живых ревизий в памяти (самые старые вытесняются)
+        const allRevs = Array.from(imgRevs.keys()).sort((a, b) => a - b);
+        const drop = new Set();
+        allRevs.forEach(r => { if (!keep.has(r)) drop.add(r); });
+        let remaining = allRevs.length - drop.size;
+        for (let i = 0; i < allRevs.length && remaining > 10; i++) {
+            const r = allRevs[i];
+            if (r !== baseImgRev && r !== curImgRev && !drop.has(r)) { drop.add(r); remaining--; }
+        }
+        if (!drop.size) return;
+
+        const stillUsed = new Set([uploadedOriginalSrc, croppedOriginalUrl, previewBlobUrl]);
+        imgRevs.forEach((e, r) => { if (!drop.has(r)) { stillUsed.add(e.fullUrl); stillUsed.add(e.prevUrl); } });
+        drop.forEach(r => {
+            const e = imgRevs.get(r);
+            if (!e) return;
+            if (e.fullUrl && !stillUsed.has(e.fullUrl)) { stillUsed.add(e.fullUrl); revokeUrl(e.fullUrl); }
+            if (e.prevUrl && !stillUsed.has(e.prevUrl)) { stillUsed.add(e.prevUrl); revokeUrl(e.prevUrl); }
+            imgRevs.delete(r);
+        });
+    }
+
+    function restoreImgRev(rev, onDone) {
+        const entry = imgRevs.get(rev);
+        if (!entry) { if (onDone) onDone(); return; }
+        const session = _imgSession;
+        const token = ++_revLoadToken;
+        curImgRev = rev;
+        syncPaidBrushSettings();
+        updateLockState();
+
+        _internalImgLoad = true;
+        croppedOriginalUrl = entry.fullUrl === uploadedOriginalSrc ? null : entry.fullUrl;
+        previewBlobUrl = entry.prevUrl;
+
+        originalImage.onload = null;
+        originalImage.src = entry.fullUrl;
+        previewImg.onload = function () {
+            _internalImgLoad = false;
+            if (session !== _imgSession || token !== _revLoadToken) return;
+            if (fxTexture) fxTexture.destroy();
+            fxTexture = glCanvas.texture(previewImg);
+            updatePhotoFilterNow();
+            updateLockState();
+            if (window.refreshPresetThumbs) window.refreshPresetThumbs();
+            if (onDone) onDone();
+        };
+        previewImg.src = entry.prevUrl;
+    }
+
+    // Если внешний обработчик (перспектива в кропе / вставка из буфера) обновил previewImg напрямую — подхватываем в историю
+    previewImg.addEventListener('load', () => {
+        if (_internalImgLoad || !previewImg.src) return;
+        const cur = imgRevs.get(curImgRev);
+        if (!cur || cur.prevUrl !== previewImg.src) {
+            const isBase = !baseImgRev;
+            const r = registerImgRev(originalImage.src || previewImg.src, previewImg.src, cur ? cur.paidBrushes : {});
+            if (isBase) baseImgRev = r;
+            if (typeof histCommit === 'function') setTimeout(histCommit, 20);
+        }
+        if (window.refreshPresetThumbs) window.refreshPresetThumbs();
+    });
+
+    // Ступенчатое сжатие больших (48 МП) кадров по 0.5x убирает муар и «лесенку» на волосах и мелких деталях
+    function drawSteppedDownscale(src, dstCanvas, tw, th) {
+        const sw = src.naturalWidth || src.videoWidth || src.width;
+        const sh = src.naturalHeight || src.videoHeight || src.height;
+        dstCanvas.width = tw;
+        dstCanvas.height = th;
+        const dstCtx = dstCanvas.getContext('2d');
+        dstCtx.imageSmoothingEnabled = true;
+        dstCtx.imageSmoothingQuality = 'high';
+        if (!sw || !sh || (sw <= tw * 1.8 && sh <= th * 1.8)) {
+            dstCtx.drawImage(src, 0, 0, tw, th);
+            return;
+        }
+        let cw = Math.max(tw, Math.round(sw * 0.5)), ch = Math.max(th, Math.round(sh * 0.5));
+        let a = document.createElement('canvas'), b = null;
+        a.width = cw; a.height = ch;
+        const ctxA = a.getContext('2d');
+        ctxA.imageSmoothingEnabled = true; ctxA.imageSmoothingQuality = 'high';
+        ctxA.drawImage(src, 0, 0, cw, ch);
+        while (cw > tw * 1.8 || ch > th * 1.8) {
+            const nw = Math.max(tw, Math.round(cw * 0.5)), nh = Math.max(th, Math.round(ch * 0.5));
+            if (!b) b = document.createElement('canvas');
+            b.width = nw; b.height = nh;
+            const ctxB = b.getContext('2d');
+            ctxB.imageSmoothingEnabled = true; ctxB.imageSmoothingQuality = 'high';
+            ctxB.drawImage(a, 0, 0, cw, ch, 0, 0, nw, nh);
+            const tmp = a; a = b; b = tmp;
+            cw = nw; ch = nh;
+        }
+        dstCtx.drawImage(a, 0, 0, cw, ch, 0, 0, tw, th);
+        a.width = a.height = 1;
+        if (b) b.width = b.height = 1;
+    }
+
     function setPreviewBlob(blob, onReady) {
         const session = _imgSession;
         const nextUrl = URL.createObjectURL(blob);
-        const prevUrl = previewBlobUrl;
         previewBlobUrl = nextUrl;
+        _internalImgLoad = true;
         previewImg.onload = function () {
+            _internalImgLoad = false;
             if (session !== _imgSession) return;
-            revokeUrl(prevUrl);
             if (fxTexture) fxTexture.destroy();
             fxTexture = glCanvas.texture(previewImg);
             if (onReady) onReady();
+            if (window.refreshPresetThumbs) window.refreshPresetThumbs();
         };
         previewImg.src = nextUrl;
     }
-    function downscaleToBlob(imgOrCanvas, maxDim, quality, cb) {
+
+    // Промежуточные правки (превью, кроп, кисти) храним в PNG без потерь — JPEG применяется только один раз при экспорте
+    function downscaleToBlob(imgOrCanvas, maxDim, cb) {
         let w = imgOrCanvas.naturalWidth || imgOrCanvas.width;
         let h = imgOrCanvas.naturalHeight || imgOrCanvas.height;
         if (w > maxDim || h > maxDim) {
@@ -4142,26 +4669,17 @@
             h = Math.max(1, Math.round(h * r));
         }
         const c = document.createElement('canvas');
-        c.width = w; c.height = h;
-        c.getContext('2d').drawImage(imgOrCanvas, 0, 0, w, h);
-        c.toBlob(blob => { c.width = c.height = 1; if (blob) cb(blob); }, 'image/jpeg', quality);
+        drawSteppedDownscale(imgOrCanvas, c, w, h);
+        c.toBlob(blob => { c.width = c.height = 1; if (blob) cb(blob); }, 'image/png');
     }
 
     document.getElementById('btn-reset-crop').onclick = () => {
         if (!cropperInstance) return;
-        if (uploadedOriginalSrc && originalImage.src !== uploadedOriginalSrc) {
-            const session = _imgSession;
-            revokeUrl(croppedOriginalUrl);
-            croppedOriginalUrl = null;
-            originalImage.onload = function () {
-                if (session !== _imgSession) return;
-                downscaleToBlob(originalImage, 1080, 0.92, blob => {
-                    setPreviewBlob(blob, () => {
-                        if (cropperInstance) cropperInstance.replace(previewImg.src);
-                    });
-                });
-            };
-            originalImage.src = uploadedOriginalSrc;
+        if (baseImgRev && curImgRev !== baseImgRev && imgRevs.has(baseImgRev)) {
+            restoreImgRev(baseImgRev, () => {
+                if (cropperInstance) cropperInstance.replace(previewImg.src);
+                if (typeof histCommit === 'function') histCommit();
+            });
         } else {
             cropperInstance.reset();
         }
@@ -4170,27 +4688,30 @@
     document.getElementById('btn-apply-crop').onclick = () => {
         if (!cropperInstance) return;
         const session = _imgSession;
+        const prevBrushes = { ...curPaidBrushes() };
         const canvas = cropperInstance.getCroppedCanvas({
             imageSmoothingEnabled: true,
             imageSmoothingQuality: 'high',
         });
         canvas.toBlob(fullBlob => {
             if (!fullBlob || session !== _imgSession) { canvas.width = canvas.height = 1; return; }
-            downscaleToBlob(canvas, 1080, 0.92, prevBlob => {
+            downscaleToBlob(canvas, 1080, prevBlob => {
                 canvas.width = canvas.height = 1;
                 if (session !== _imgSession) return;
-                revokeUrl(croppedOriginalUrl);
                 croppedOriginalUrl = URL.createObjectURL(fullBlob);
                 originalImage.onload = function () {
                     if (session !== _imgSession) return;
                     setPreviewBlob(prevBlob, () => {
+                        registerImgRev(croppedOriginalUrl, previewBlobUrl, prevBrushes);
                         updatePhotoFilterNow();
+                        updateLockState();
                         closeCropper();
+                        if (typeof histCommit === 'function') histCommit();
                     });
                 };
                 originalImage.src = croppedOriginalUrl;
             });
-        }, 'image/jpeg', 0.98);
+        }, 'image/png');
     };
 
     document.querySelectorAll('.ratio-btn').forEach(btn => {
@@ -4206,18 +4727,19 @@
         const file = e.target.files[0];
         if (!file) return;
         const session = ++_imgSession;
-        revokeUrl(uploadedOriginalSrc);
-        revokeUrl(croppedOriginalUrl);
+        clearAllImgRevs();
         croppedOriginalUrl = null;
         uploadedOriginalSrc = URL.createObjectURL(file);
 
         originalImage.onload = function () {
             if (session !== _imgSession) return;
-            downscaleToBlob(originalImage, 1080, 0.92, blob => {
+            downscaleToBlob(originalImage, 1080, blob => {
                 setPreviewBlob(blob, () => {
+                    baseImgRev = registerImgRev(uploadedOriginalSrc, previewBlobUrl, {});
                     glCanvas.style.display = 'block';
                     placeholder.classList.add('hidden');
                     updatePhotoFilterNow();
+                    if (typeof histSyncBase === 'function') histSyncBase();
                 });
             });
         };
@@ -4229,6 +4751,7 @@
 
     function resetEditor() {
         _imgSession++;
+        _revLoadToken++;
         if (_filterRaf) { cancelAnimationFrame(_filterRaf); _filterRaf = 0; }
         if (fxTexture) { fxTexture.destroy(); fxTexture = null; }
         releaseCanvasGpuTemp(glCanvas, false);
@@ -4238,6 +4761,7 @@
         originalImage.onload = null;
         previewImg.removeAttribute('src');
         originalImage.removeAttribute('src');
+        clearAllImgRevs();
         revokeUrl(uploadedOriginalSrc);
         revokeUrl(croppedOriginalUrl);
         revokeUrl(previewBlobUrl);
@@ -4251,6 +4775,7 @@
         presetSettings = { ...defaultSettings };
         activePresetId = 'none';
 
+        if (window.clearPresetThumbs) window.clearPresetThumbs();
         closeSlider();
         updateLockState();
 
@@ -4273,6 +4798,8 @@
     });
 
     btnSave.addEventListener('click', () => {
+        syncPaidBrushSettings();
+        updateLockState();
         if (hasLockedActive) {
             if (tg.showAlert) tg.showAlert("Для сохранения фото необходимо убрать Premium-эффекты или оплатить подписку.");
             else alert("Для сохранения фото необходимо убрать Premium-эффекты или оплатить подписку.");
@@ -4288,8 +4815,8 @@
         if (exportMode === 'HDR') maxDim = 1920;
         if (exportMode === '2K') maxDim = 2560;
 
-        let ow = originalImage.naturalWidth || originalImage.width;
-        let oh = originalImage.naturalHeight || originalImage.height;
+        const ow = originalImage.naturalWidth || originalImage.width;
+        const oh = originalImage.naturalHeight || originalImage.height;
         let tw = ow, th = oh;
         if (ow > maxDim || oh > maxDim) {
             const ratio = Math.min(maxDim / ow, maxDim / oh);
@@ -4298,9 +4825,7 @@
         }
 
         const temp2dCanvas = document.createElement('canvas');
-        temp2dCanvas.width = tw;
-        temp2dCanvas.height = th;
-        temp2dCanvas.getContext('2d').drawImage(originalImage, 0, 0, tw, th);
+        drawSteppedDownscale(originalImage, temp2dCanvas, tw, th);
 
         let tempGlCanvas;
         try { tempGlCanvas = fx.canvas(); } catch (e) { temp2dCanvas.width = temp2dCanvas.height = 1; alert("Ошибка рендера высокого качества."); return; }
@@ -4314,7 +4839,6 @@
         exportCanvas.height = tempGlCanvas.height;
         exportCanvas.getContext('2d').drawImage(tempGlCanvas, 0, 0);
 
-        // Сразу освобождаем всю видеопамять 2K-рендера и закрываем временный WebGL-контекст
         tempTex.destroy();
         releaseCanvasGpuTemp(tempGlCanvas, true);
         try {
@@ -4354,7 +4878,6 @@
                 return;
             }
 
-            // DataURL создаётся только в редком запасном сценарии показа оверлея сохранения
             const fr = new FileReader();
             fr.onload = () => {
                 document.getElementById('export-preview').src = fr.result;
@@ -4512,25 +5035,39 @@
 
         if (apply && dbDirty) {
             const session = _imgSession;
-            currentSettings[dbTool] = 1;
-            updateLockState();
+            const usedTool = dbTool;
+            const nextPaid = { ...curPaidBrushes() };
+            if (usedTool === 'dodgeburn' || usedTool === 'fog') nextPaid[usedTool] = 1;
             dbRefresh();
+
+            let fullReady = null, prevReady = null;
+            const tryCommitRev = () => {
+                if (!fullReady || !prevReady || session !== _imgSession) return;
+                croppedOriginalUrl = URL.createObjectURL(fullReady);
+                originalImage.onload = null;
+                originalImage.src = croppedOriginalUrl;
+                setPreviewBlob(prevReady, () => {
+                    registerImgRev(croppedOriginalUrl, previewBlobUrl, nextPaid);
+                    updatePhotoFilterNow();
+                    updateLockState();
+                    if (typeof histCommit === 'function') histCommit();
+                });
+            };
 
             dbCanvas.toBlob(fullBlob => {
                 dbCanvas.width = dbCanvas.height = 1;
                 if (!fullBlob || session !== _imgSession) return;
-                revokeUrl(croppedOriginalUrl);
-                croppedOriginalUrl = URL.createObjectURL(fullBlob);
-                originalImage.onload = null;
-                originalImage.src = croppedOriginalUrl;
-            }, 'image/jpeg', 0.98);
+                fullReady = fullBlob;
+                tryCommitRev();
+            }, 'image/png');
 
             dbPrevCanvas.toBlob(prevBlob => {
                 dbPrevCanvas.width = dbPrevCanvas.height = 1;
                 if (typeof dbTmpA !== 'undefined') { dbTmpA.width = dbTmpA.height = 1; dbTmpB.width = dbTmpB.height = 1; }
                 if (!prevBlob || session !== _imgSession) return;
-                setPreviewBlob(prevBlob, () => updatePhotoFilterNow());
-            }, 'image/jpeg', 0.95);
+                prevReady = prevBlob;
+                tryCommitRev();
+            }, 'image/png');
         } else {
             dbShrinkWorkCanvases();
             if (fxTexture) fxTexture.destroy();
@@ -4851,7 +5388,7 @@
 
     // ---------- шейдер ----------
     const FX_FS = `
-        uniform sampler2D tex; uniform sampler2D lut; uniform sampler2D stamp; uniform sampler2D cam; uniform sampler2D seg; uniform vec2 res; uniform float useStamp, stR, stG, stB;
+        uniform sampler2D tex; uniform sampler2D lut; uniform sampler2D stamp; uniform sampler2D cam; uniform sampler2D seg; uniform vec2 res, segRes; uniform float useStamp, stR, stG, stB;
         uniform float aspect, seed, ca, dist, useLut, shH, shS, hiH, hiS, bal, gAmt, gSize, gRough, gShadow,
             lkAmt, lkHue, lkPos, dust, scr, mType, mX, mY, mSize, mAng, mFeather, mInv, mExp, mSat, mTemp, mShow, mSeg;
         uniform vec4 U1, U2, U3, U4, U5, U6, U7, U8, U9, U10, U11, U12, U13, U14, U15, U16;
@@ -5054,7 +5591,19 @@
                 p = vec2(p.x * cs + p.y * sn, -p.x * sn + p.y * cs);
                 float f = max(mFeather, 0.02);
                 float m;
-                if (mSeg > 0.5) { vec4 sg = texture2D(seg, uv); m = sg.r + sg.a * 0.4 * (1.0 - sg.r); }   // person + a little of the first plan
+                if (mSeg > 0.5) {
+                vec2 sp = uv * segRes - 0.5, si = floor(sp), sf = sp - si, spx = 1.0 / max(segRes, vec2(1.0)), sp0 = (si + 0.5) * spx;
+                vec4 s00 = texture2D(seg, sp0), s10 = texture2D(seg, sp0 + vec2(spx.x, 0.0)), s01 = texture2D(seg, sp0 + vec2(0.0, spx.y)), s11 = texture2D(seg, sp0 + spx);
+                vec4 sg = mix(mix(s00, s10, sf.x), mix(s01, s11, sf.x), sf.y);
+                if (max(max(s00.r, s10.r), max(s01.r, s11.r)) - min(min(s00.r, s10.r), min(s01.r, s11.r)) >= 0.02) {
+                    vec3 r0 = texture2D(tex, uv).rgb;
+                    vec3 d00 = texture2D(tex, sp0).rgb - r0, d10 = texture2D(tex, sp0 + vec2(spx.x, 0.0)).rgb - r0, d01 = texture2D(tex, sp0 + vec2(0.0, spx.y)).rgb - r0, d11 = texture2D(tex, sp0 + spx).rgb - r0;
+                    float w00 = (1.0 - sf.x) * (1.0 - sf.y) * exp(-dot(d00, d00) * 30.0), w10 = sf.x * (1.0 - sf.y) * exp(-dot(d10, d10) * 30.0), w01 = (1.0 - sf.x) * sf.y * exp(-dot(d01, d01) * 30.0), w11 = sf.x * sf.y * exp(-dot(d11, d11) * 30.0);
+                    float ws = w00 + w10 + w01 + w11;
+                    if (ws > 1e-4) sg = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / ws;
+                }
+                m = sg.r + sg.a * 0.4 * (1.0 - sg.r);
+            }  // person + a little of the first plan
                 else if (mType < 1.5) m = smoothstep(-f * 0.5, f * 0.5, p.y);
                 else m = 1.0 - smoothstep(max(1.0 - f, 0.0), 1.0, length(p) / max(mSize, 0.02));
                 if (mInv > 0.5) m = 1.0 - m;
@@ -5261,7 +5810,7 @@
             if (useStamp > 0.5) col = mix(col, vec3(stR, stG, stB), texture2D(stamp, vec2(uv.x, 1.0 - uv.y)).r);
             gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
         }`;
-    const FX_UNI = ['tex','lut','res','aspect','seed','ca','dist','useLut','shH','shS','hiH','hiS','bal','gAmt','gSize','gRough','gShadow',
+    const FX_UNI = ['tex','lut','res','segRes','aspect','seed','ca','dist','useLut','shH','shS','hiH','hiS','bal','gAmt','gSize','gRough','gShadow',
         'lkAmt','lkHue','lkPos','dust','scr','mType','mX','mY','mSize','mAng','mFeather','mInv','mExp','mSat','mTemp','mShow','mSeg','seg','stamp','useStamp','stR','stG','stB','U1','U2','U3','U4','U5','U6','U7','U8','U9','U10','U11','U12','U13','U14','U15','U16','cam'];
 
     function createFxRenderer(canvas) {
@@ -5355,6 +5904,7 @@
             gl.viewport(0, 0, dw, dh);
             gl.uniform1i(u.tex, 0); gl.uniform1i(u.lut, 1); gl.uniform1i(u.stamp, 2); gl.uniform1i(u.cam, 3); gl.uniform1i(u.seg, 4);
             gl.uniform2f(u.res, dw, dh); gl.uniform1f(u.aspect, dw / dh);
+            if (u.segRes) gl.uniform2f(u.segRes, (P.mSeg > 0.5 && window.subjMask) ? window.subjMask.w : 1, (P.mSeg > 0.5 && window.subjMask) ? window.subjMask.h : 1);
             for (const k in P) if (u[k] !== undefined && u[k] !== null && k !== 'tex' && k !== 'lut') { const v = P[k]; if (Array.isArray(v)) gl.uniform4f(u[k], v[0], v[1], v[2], v[3]); else gl.uniform1f(u[k], v); }
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -5686,31 +6236,60 @@
     }
     document.getElementById('nav-fx').addEventListener('click', renderFx);
 
-    // ---------- отмена / повтор ----------
+    // ---------- отмена / повтор (включая кроп и кисти + защита Premium-замка) ----------
+    const _pbUpdateLock = updateLockState;
+    updateLockState = function () {
+        syncPaidBrushSettings();
+        _pbUpdateLock();
+        const pb = curPaidBrushes();
+        if (!isPremium && (pb.dodgeburn || pb.fog)) {
+            hasLockedActive = true;
+            document.getElementById('premium-banner').classList.remove('hidden');
+            document.getElementById('watermark-overlay').classList.add('active');
+        }
+    };
+
     const undoBtn = document.getElementById('btn-undo'), redoBtn = document.getElementById('btn-redo');
     let undoStack = [], redoStack = [], lastSnap = null;
-    const fxSnap = () => JSON.stringify({ cs: currentSettings, ps: presetSettings, id: activePresetId, fx: fxs, k: presetK, fo: presetFlashOv });
+    const fxSnap = () => { syncPaidBrushSettings(); return JSON.stringify({ cs: currentSettings, ps: presetSettings, id: activePresetId, fx: fxs, k: presetK, fo: presetFlashOv, ir: curImgRev }); };
     function histBtns() { undoBtn.disabled = !undoStack.length; redoBtn.disabled = !redoStack.length; }
+    function histSyncBase() { lastSnap = fxSnap(); histBtns(); }
     function histReset() { undoStack = []; redoStack = []; lastSnap = fxSnap(); histBtns(); }
     function histCommit() {
+        if (!curImgRev) return;
         const s = fxSnap();
-        if (lastSnap === null) lastSnap = s;
+        if (lastSnap === null) { lastSnap = s; return; }
         if (s === lastSnap) return;
+        try {
+            const prev = JSON.parse(lastSnap);
+            if (!prev.ir) { lastSnap = s; histBtns(); return; }
+        } catch (_) {}
         undoStack.push(lastSnap); if (undoStack.length > 60) undoStack.shift();
-        redoStack = []; lastSnap = s; histBtns();
+        redoStack = []; lastSnap = s; gcImgRevs(); histBtns();
     }
-    function histRestore(str) {
+    function histRestore(str, allowImgSwitch) {
         const s = JSON.parse(str);
         closeSlider();
-        currentSettings = s.cs; presetSettings = s.ps; activePresetId = s.id; fxs = s.fx; presetK = s.k; presetFlashOv = s.fo || null; kSync();
+        currentSettings = s.cs; presetSettings = s.ps; activePresetId = s.id; fxs = s.fx; presetK = s.k; presetFlashOv = s.fo || null;
+        if (!allowImgSwitch) ['dodgeburn', 'fog', 'blurbrush', 'heal', 'detail'].forEach(k => delete currentSettings[k]);
+        kSync();
         document.querySelectorAll('.preset-item').forEach(el => el.classList.toggle('selected', el.dataset.id === activePresetId));
         kIconSync();
-        lastSnap = str;
+        if (allowImgSwitch && s.ir && s.ir !== curImgRev && imgRevs.has(s.ir)) {
+            restoreImgRev(s.ir, () => {
+                lastSnap = fxSnap();
+                if (window.refreshSubjectLook) window.refreshSubjectLook();
+                histBtns();
+            });
+            return;
+        }
+        syncPaidBrushSettings();
+        lastSnap = fxSnap();
         updatePhotoFilter(); updateLockState(); histBtns();
     }
     function histBusy() { return !fxTexture || cropperInstance || isDBActive; }
-    undoBtn.onclick = () => { histCommit(); if (histBusy() || !undoStack.length) return; redoStack.push(fxSnap()); histRestore(undoStack.pop()); histBtns(); };
-    redoBtn.onclick = () => { if (histBusy() || !redoStack.length) return; undoStack.push(fxSnap()); histRestore(redoStack.pop()); histBtns(); };
+    undoBtn.onclick = () => { histCommit(); if (histBusy() || !undoStack.length) return; redoStack.push(fxSnap()); histRestore(undoStack.pop(), true); gcImgRevs(); histBtns(); };
+    redoBtn.onclick = () => { if (histBusy() || !redoStack.length) return; undoStack.push(fxSnap()); histRestore(redoStack.pop(), true); gcImgRevs(); histBtns(); };
     let _histTimer = 0;
     ['pointerup', 'change', 'click'].forEach(ev => document.addEventListener(ev, e => {
         if (!fxTexture || isHolding) return;
@@ -6388,6 +6967,193 @@
     window.presetSearchInput = el => { presetQuery = el.value; itemsContainer.scrollLeft = 0; renderPresetItems(); };
     document.addEventListener('click', e => { if (e.target.closest && e.target.closest('[data-tab]')) { presetSearchOpen = false; presetQuery = ''; } }, true);   // bottom bar: leave the search
 
+    // ---------- ЖИВЫЕ МИНИАТЮРЫ ПРЕСЕТОВ (IntersectionObserver + 108x108 GPU кэш) ----------
+    const THUMB_SZ = 108;
+    const _thumbCache = new Map();
+    const _thumbQueue = [];
+    const _thumbPending = new Set();
+    let _thumbGl = undefined, _thumbTex = null, _thumbSrcKey = '', _thumbOrigUrl = '', _thumbPumpRaf = 0;
+    const _thumbSrc2D = document.createElement('canvas');
+    const _thumbOut2D = document.createElement('canvas');
+
+    function ensureThumbGl() {
+        if (_thumbGl !== undefined) {
+            const gl = _thumbGl && _thumbGl._ && _thumbGl._.gl;
+            if (gl && gl.isContextLost && gl.isContextLost()) { _thumbGl = undefined; _thumbTex = null; _thumbSrcKey = ''; }
+            else return _thumbGl;
+        }
+        try {
+            const c = fx.canvas();
+            c._isThumb = true;
+            c.addEventListener('webglcontextlost', e => { e.preventDefault(); _thumbTex = null; _thumbSrcKey = ''; c._postChain = undefined; ['_baseRenderer', '_bloomRenderer', '_halRenderer', '_hslRenderer', '_flashRenderer', '_fxRenderer'].forEach(k => { c[k] = undefined; }); }, false);
+            _thumbGl = c;
+        } catch (e) { _thumbGl = null; }
+        return _thumbGl;
+    }
+
+    function ensureThumbSource() {
+        if (!fxTexture || !previewImg.src || !(previewImg.naturalWidth || previewImg.width)) return false;
+        const key = previewImg.src + ':' + (previewImg.naturalWidth || previewImg.width);
+        if (_thumbSrcKey === key && _thumbOrigUrl) return true;
+        const glCv = ensureThumbGl();
+        if (!glCv) return false;
+
+        const iw = previewImg.naturalWidth || previewImg.width, ih = previewImg.naturalHeight || previewImg.height;
+        const side = Math.min(iw, ih), sx = Math.floor((iw - side) * 0.5), sy = Math.floor((ih - side) * 0.38); // чуть выше центра (лица в портретах)
+        const cropCv = document.createElement('canvas');
+        cropCv.width = cropCv.height = Math.min(side, THUMB_SZ * 2);
+        const cctx = cropCv.getContext('2d');
+        cctx.imageSmoothingEnabled = true; cctx.imageSmoothingQuality = 'high';
+        cctx.drawImage(previewImg, sx, sy, side, side, 0, 0, cropCv.width, cropCv.height);
+        drawSteppedDownscale(cropCv, _thumbSrc2D, THUMB_SZ, THUMB_SZ);
+        cropCv.width = cropCv.height = 1;
+
+        if (_thumbTex) { try { _thumbTex.destroy(); } catch (_) {} }
+        _thumbTex = glCv.texture(_thumbSrc2D);
+        _thumbOrigUrl = _thumbSrc2D.toDataURL('image/jpeg', 0.85);
+        _thumbSrcKey = key;
+        _thumbCache.clear();
+        _thumbCache.set(key + ':none', _thumbOrigUrl);
+        return true;
+    }
+
+    function thumbKeyFor(p) {
+        if (!previewImg.src) return '';
+        const base = (previewImg.src + ':' + (previewImg.naturalWidth || previewImg.width));
+        if (p.id === 'none') return base + ':none';
+        if (String(p.id).startsWith('u_')) return base + ':' + p.id + ':' + JSON.stringify([p.ps, p.cs, p.fx]).length;
+        return base + ':' + p.id + ':' + (p.variants ? presetVariant : 's');
+    }
+
+    function renderSingleThumbUrl(p) {
+        if (!ensureThumbSource()) return '';
+        const k = thumbKeyFor(p);
+        if (_thumbCache.has(k)) return _thumbCache.get(k);
+        if (p.id === 'none') return _thumbOrigUrl;
+
+        const glCv = ensureThumbGl();
+        if (!glCv || !_thumbTex) return '';
+
+        let psThumb, csThumb, rawFx;
+        if (String(p.id).startsWith('u_')) {
+            psThumb = upClone(p.ps);
+            if (psThumb.flashTuning) psThumb.flashTuning = { ...psThumb.flashTuning, centerX: 0.5, centerY: 0.55, seg: false, noSubj: false, conf: 0.65 };
+            csThumb = upClone(p.cs);
+            rawFx = upClone(p.fx);
+        } else {
+            // Читаем вариант напрямую без вызова геттера p.glfx, чтобы рендер превью никогда не запускал скачивание нейросетей
+            const vObj = p.variants ? p.variants[presetVariant] : { glfx: p.glfx, fx: p.fx || {} };
+            psThumb = { ...vObj.glfx };
+            if (psThumb.flashAuto && psThumb.flashTuning) {
+                psThumb.flashTuning = { ...psThumb.flashTuning, centerX: 0.5, centerY: 0.55, subjRX: 0.32, subjRY: 0.46, conf: 0.65, noSubj: false, seg: false };
+            }
+            csThumb = defaultSettings;
+            rawFx = { ...(vObj.fx || {}) };
+        }
+        if (rawFx.mAuto) Object.assign(rawFx, { mX: 50, mY: 54, mSize: 42, mNoSubj: 0, mSegOn: 0 });
+
+        const savedFxs = fxs, savedK = presetK, savedMask = fxMaskShow, savedOv = presetFlashOv;
+        let url = '';
+        try {
+            presetK = 1; fxMaskShow = false; presetFlashOv = null;
+            fxs = { ...fxDefaults(), ...rawFx, dsDate: savedFxs.dsDate };
+            _fxApplyOrig(glCv, _thumbTex, csThumb, psThumb);
+            _thumbOut2D.width = _thumbOut2D.height = THUMB_SZ;
+            _thumbOut2D.getContext('2d').drawImage(glCv, 0, 0, THUMB_SZ, THUMB_SZ);
+            url = _thumbOut2D.toDataURL('image/jpeg', 0.84);
+            _thumbCache.set(k, url);
+        } catch (e) { url = ''; }
+        finally {
+            fxs = savedFxs; presetK = savedK; fxMaskShow = savedMask; presetFlashOv = savedOv;
+        }
+        return url;
+    }
+
+    function pumpThumbQueue() {
+        _thumbPumpRaf = 0;
+        if (!_thumbQueue.length) return;
+        if (!fxTexture || _filterRaf || isDrawingDB) { _thumbPumpRaf = requestAnimationFrame(pumpThumbQueue); return; }
+        const t0 = performance.now();
+        while (_thumbQueue.length && (performance.now() - t0) < 6.5) {
+            const card = _thumbQueue.shift();
+            _thumbPending.delete(card);
+            if (!card.isConnected) continue;
+            const id = card.dataset.id;
+            const p = presetsData.find(x => x.id === id) || userPresets.find(x => x.id === id);
+            if (!p) continue;
+            const url = renderSingleThumbUrl(p);
+            const th = card.querySelector('.preset-thumb');
+            if (url && th) { th.style.backgroundImage = `url("${url}")`; th.style.opacity = '1'; }
+        }
+        if (_thumbQueue.length) _thumbPumpRaf = requestAnimationFrame(pumpThumbQueue);
+    }
+
+    const _thumbObserver = (typeof IntersectionObserver !== 'undefined') ? new IntersectionObserver(entries => {
+        entries.forEach(en => {
+            if (!en.isIntersecting) return;
+            _thumbObserver.unobserve(en.target);
+            if (!_thumbPending.has(en.target)) {
+                _thumbPending.add(en.target);
+                _thumbQueue.push(en.target);
+            }
+        });
+        if (_thumbQueue.length && !_thumbPumpRaf) _thumbPumpRaf = requestAnimationFrame(pumpThumbQueue);
+    }, { root: itemsContainer, rootMargin: '0px 150px 0px 150px', threshold: 0.01 }) : null;
+
+    function observePresetThumbs() {
+        _thumbQueue.length = 0;
+        _thumbPending.clear();
+        if (_thumbObserver) _thumbObserver.disconnect();
+        if (!fxTexture || !previewImg.src || !(previewImg.naturalWidth || previewImg.width)) return;
+        ensureThumbSource();
+        itemsContainer.querySelectorAll('.preset-item[data-id]').forEach(card => {
+            const id = card.dataset.id;
+            const p = presetsData.find(x => x.id === id) || userPresets.find(x => x.id === id);
+            if (!p) return;
+            const cached = _thumbCache.get(thumbKeyFor(p));
+            const th = card.querySelector('.preset-thumb');
+            if (cached && th) { th.style.backgroundImage = `url("${cached}")`; th.style.opacity = '1'; return; }
+            if (_thumbObserver) _thumbObserver.observe(card);
+            else { _thumbPending.add(card); _thumbQueue.push(card); }
+        });
+        if (_thumbQueue.length && !_thumbPumpRaf) _thumbPumpRaf = requestAnimationFrame(pumpThumbQueue);
+    }
+
+    window.clearPresetThumbs = function () {
+        _thumbQueue.length = 0; _thumbPending.clear();
+        if (_thumbObserver) _thumbObserver.disconnect();
+        if (_thumbTex) { try { _thumbTex.destroy(); } catch (_) {} _thumbTex = null; }
+        _thumbSrcKey = ''; _thumbOrigUrl = ''; _thumbCache.clear();
+    };
+    window.refreshPresetThumbs = function () {
+        _thumbSrcKey = '';
+        const act = document.querySelector('.nav-item.active');
+        if (!act || act.getAttribute('data-tab') === 'presets') observePresetThumbs();
+    };
+
+    // Живое превью текущего кадра в модальном окне «Новый пресет» / «Мой пресет»
+    function syncModalUpThumb(presetObj) {
+        const box = upEl('up-thumb');
+        if (!box) return;
+        if (!fxTexture || !glCanvas.width) { box.style.backgroundImage = ''; box.style.boxShadow = 'none'; return; }
+        try {
+            let url = '';
+            if (presetObj) url = renderSingleThumbUrl(presetObj);
+            else {
+                const sw = glCanvas.width, sh = glCanvas.height, side = Math.min(sw, sh);
+                const c = document.createElement('canvas'); c.width = c.height = 140;
+                c.getContext('2d').drawImage(glCanvas, (sw - side) * 0.5, (sh - side) * 0.38, side, side, 0, 0, 140, 140);
+                url = c.toDataURL('image/jpeg', 0.88);
+                c.width = c.height = 1;
+            }
+            if (url) { box.style.backgroundImage = `url("${url}")`; box.style.boxShadow = `inset 0 0 0 3px ${upColor}`; }
+        } catch (_) {}
+    }
+    const _origUpCreate = window.uPresetCreate, _origUpEdit = window.uPresetEdit;
+    window.uPresetCreate = function () { _origUpCreate(); syncModalUpThumb(null); };
+    window.uPresetEdit = function (ev, id) { _origUpEdit(ev, id); syncModalUpThumb(userPresets.find(x => x.id === id)); };
+    upEl('up-colors').addEventListener('click', () => { const box = upEl('up-thumb'); if (box && box.style.backgroundImage) box.style.boxShadow = `inset 0 0 0 3px ${upColor}`; });
+
     function renderPresetItems() {
         const tab = currentTab, q = normQ(presetQuery).trim();
         itemsContainer.innerHTML = '';
@@ -6406,13 +7172,19 @@
             list = [...presetsData, ...userPresets].filter(p => favoritePresets.includes(p.id));
             if (!list.length) { itemsContainer.innerHTML = '<div style="color: #888; font-size: 12px; margin: auto;">Нет избранных пресетов</div>'; kIconSync(); return; }
         } else if (presetCat !== 'all') {
-            list = presetsData.filter(p => p.id === 'none' || presetCatOf(p.id) === presetCat);                // ORIG stays first in every category
+            list = presetsData.filter(p => p.id === 'none' || presetCatOf(p.id) === presetCat);
         }
+        const hasPhoto = !!(fxTexture && previewImg.src && (previewImg.naturalWidth || previewImg.width));
+        if (hasPhoto) ensureThumbSource();
+
         let html = head;
         list.forEach(p => {
             const user = String(p.id).startsWith('u_'), isLocked = p.isPro && !isPremium, isFav = favoritePresets.includes(p.id);
             const favIcon = p.id !== 'none' ? `<div class="fav-icon" onclick="toggleFavorite(event, '${p.id}')">${isFav ? '★' : '☆'}</div>` : '';
-            const thumb = `background-color:${p.color};opacity:0.8`;
+            const cached = hasPhoto ? _thumbCache.get(thumbKeyFor(p)) : '';
+            const thumb = cached
+                ? `background-color:${p.color};background-image:url(&quot;${cached}&quot;);opacity:1`
+                : `background-color:${p.color};opacity:0.8`;
             const label = user ? `<div class="preset-label" style="background-color:${p.color};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-sizing:border-box;padding-left:3px;padding-right:3px">${p.name.replace(/[<>&]/g, '')}</div>` : `<div class="preset-label" style="background-color:${p.color};">${p.name}</div>`;
             html += `
                 <div class="preset-item ${isLocked ? 'locked' : ''} ${p.id === activePresetId ? 'selected' : ''}" data-id="${p.id}" onclick="applyPreset('${p.id}')">
@@ -6425,8 +7197,26 @@
         });
         itemsContainer.innerHTML = html;
         kIconSync();
+        if (hasPhoto) observePresetThumbs();
     }
 
+    renderPresets = function (tab = 'presets') {
+        const box = document.getElementById('preset-search');
+        if (presetSearchOpen && box && document.activeElement === box && tab === currentTab) { renderPresetItems(); return; }
+        const keep = subTabsContainer.scrollLeft;
+        currentTab = tab;
+        const srch = presetSearchOpen
+            ? `<div class="srch-box">${SRCH_SVG}<input id="preset-search" type="text" value="${escAttr(presetQuery)}" placeholder="Поиск пресета" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" oninput="presetSearchInput(this)" onkeydown="if(event.key==='Enter')this.blur()"><span class="srch-x" onclick="presetSearchToggle(false)" aria-label="Закрыть поиск">✕</span></div>`
+            : `<div class="sub-tab srch-btn" onclick="presetSearchToggle(true)" aria-label="Поиск">${SRCH_SVG}</div>`;
+        const searching = presetSearchOpen && normQ(presetQuery).trim();
+        const fav = `<div class="sub-tab fav-btn ${tab === 'favorites' ? 'active' : ''}" onclick="presetNav('favorites')" aria-label="ИЗБРАННОЕ">${STAR_SVG}</div>`;
+        const mine = `<div class="sub-tab ${tab === 'mine' ? 'active' : ''}" onclick="presetNav('mine')">МОИ</div>`;
+        const cats = '<div class="sub-sep"></div>' + PRESET_CATS.map(([k, l]) => `<div class="sub-tab cat ${tab === 'presets' && presetCat === k && !searching ? 'active' : ''}" onclick="presetNav('presets','${k}')">${l}</div>`).join('');
+        subTabsContainer.innerHTML = srch + fav + (tab === 'mine' ? '' : variantToggleHTML()) + mine + cats;
+        subTabsContainer.scrollLeft = keep;
+        renderPresetItems();
+    };
+    renderPresets(currentTab);
     renderPresets = function (tab = 'presets') {
         const box = document.getElementById('preset-search');
         if (presetSearchOpen && box && document.activeElement === box && tab === currentTab) { renderPresetItems(); return; }     // typing: keep the box (and caret) alive, only refresh the list
