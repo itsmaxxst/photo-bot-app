@@ -1493,8 +1493,6 @@
         };
         const DEPTH = {
             enabled: true,
-            libV3: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3',
-            modelV2: 'onnx-community/depth-anything-v2-small',
             lib: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
             model: 'Xenova/depth-anything-small-hf',
             timeoutMs: 120000
@@ -1663,7 +1661,8 @@
             async function createMpInstance(mod, fileset, modelPath, delegate) {
                 const isWorker = typeof document === 'undefined';
                 let mpCanvas = undefined;
-                if (isWorker) {
+                // Проверка WebGL в воркере нужна только для GPU-делегата; CPU-делегат работает везде
+                if (isWorker && delegate === 'GPU') {
                     if (typeof OffscreenCanvas === 'undefined') throw new Error('no OffscreenCanvas');
                     mpCanvas = new OffscreenCanvas(1, 1);
                     if (!mpCanvas.getContext('webgl2') && !mpCanvas.getContext('webgl')) throw new Error('no worker WebGL');
@@ -1674,7 +1673,6 @@
                 };
                 if (mpCanvas) opts.canvas = mpCanvas;
                 const inst = await mod.ImageSegmenter.createFromOptions(fileset, opts);
-                // Короткий прогревочный тест 32x32 проверяет работоспособность GPU-шейдеров и компилирует их заранее
                 const warm = make2DCanvas(32, 32);
                 if (warm) {
                     try {
@@ -1716,31 +1714,19 @@
                 if (depthPipe) return Promise.resolve(depthPipe);
                 if (depthLoad) return depthLoad;
                 depthLoad = (async () => {
-                    try {
-                        const tf3 = await importMod(CFG.depth.libV3);
-                        tf3.env.allowLocalModels = false;
-                        if (tf3.env.backends && tf3.env.backends.onnx && tf3.env.backends.onnx.wasm) {
-                            tf3.env.backends.onnx.wasm.numThreads = 1;
-                            tf3.env.backends.onnx.wasm.proxy = false;
-                        }
-                        depthPipe = await tf3.pipeline('depth-estimation', CFG.depth.modelV2, { dtype: 'q8' });
-                        depthMod = tf3;
-                        return depthPipe;
-                    } catch (_) {
-                        const tf2 = await importMod(CFG.depth.lib);
-                        tf2.env.allowLocalModels = false;
-                        if (tf2.env.backends && tf2.env.backends.onnx && tf2.env.backends.onnx.wasm) {
-                            tf2.env.backends.onnx.wasm.numThreads = 1;
-                            tf2.env.backends.onnx.wasm.proxy = false;
-                        }
-                        depthPipe = await tf2.pipeline('depth-estimation', CFG.depth.model);
-                        depthMod = tf2;
-                        return depthPipe;
+                    const tf2 = await importMod(CFG.depth.lib);
+                    tf2.env.allowLocalModels = false;
+                    if (tf2.env.backends && tf2.env.backends.onnx && tf2.env.backends.onnx.wasm) {
+                        tf2.env.backends.onnx.wasm.numThreads = 1;
+                        tf2.env.backends.onnx.wasm.proxy = false;
                     }
+                    depthPipe = await tf2.pipeline('depth-estimation', CFG.depth.model);
+                    depthMod = tf2;
+                    return depthPipe;
                 })().catch(err => { depthLoad = null; throw err; });
                 return depthLoad;
             }
-
+            
             function extractRawMasks(seg, c) {
                 const res = seg.segment(c);
                 try {
@@ -1961,50 +1947,49 @@
         let _seg = { key: '', status: 'idle', subj: null, depth: 'idle', pm: null }, _maskId = 0;
         let _vWorker = undefined, _vCallbacks = new Map(), _vMsgId = 0, _localCore = null;
         let _segLoadedOnce = false, _depthLoadedOnce = false;
+        window.__visionWorkerSrc = 'const CREATE_CORE = ' + createVisionCore.toString() + ';\n(' + visionWorkerEntry.toString() + ')();';
 
         function getLocalCore() { return _localCore || (_localCore = createVisionCore({ seg: SEG, depth: DEPTH })); }
-        function getVisionWorker() {
-            if (_vWorker !== undefined) return _vWorker;
-            try {
-                const src = 'const CREATE_CORE = ' + createVisionCore.toString() + ';\n(' + visionWorkerEntry.toString() + ')();';
-                window.__visionWorkerSrc = src;
-                let w;
-                if (navigator.serviceWorker && navigator.serviceWorker.controller && localStorage.getItem('pe_vw_cached') === '1') {
-                    w = new Worker('./__vision_worker__.js');
-                } else {
-                    const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
-                    w = new Worker(url);
-                    setTimeout(() => URL.revokeObjectURL(url), 5000);
-                }
-                w.onmessage = e => {
-                    const { id, ok, res, err } = e.data || {};
-                    const cb = _vCallbacks.get(id);
-                    if (!cb) return;
-                    _vCallbacks.delete(id);
-                    clearTimeout(cb.tm);
-                    if (ok) cb.resolve(res); else cb.reject(new Error(err || 'worker error'));
-                };
-                w.onerror = () => {
-                    _vCallbacks.forEach(cb => { clearTimeout(cb.tm); cb.reject(new Error('worker crash')); });
-                    _vCallbacks.clear();
+        function spawnVisionWorker(useBlob) {
+            let w;
+            if (!useBlob && navigator.serviceWorker && navigator.serviceWorker.controller && localStorage.getItem('pe_vw_cached') === '1') {
+                w = new Worker('./__vision_worker__.js');
+            } else {
+                const url = URL.createObjectURL(new Blob([window.__visionWorkerSrc], { type: 'application/javascript' }));
+                w = new Worker(url);
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+            }
+            let alive = false;
+            w.onmessage = e => {
+                alive = true;
+                const { id, ok, res, err } = e.data || {};
+                const cb = _vCallbacks.get(id);
+                if (!cb) return;
+                _vCallbacks.delete(id);
+                clearTimeout(cb.tm);
+                if (ok) cb.resolve(res); else cb.reject(new Error(err || 'worker error'));
+            };
+            w.onerror = ev => {
+                if (!alive && !useBlob) {
+                    ev.preventDefault();
                     try { w.terminate(); } catch (_) {}
-                    _vWorker = null;
-                };
-                w.postMessage({ type: 'init', cfg: { seg: SEG, depth: DEPTH } });
-                _vWorker = w;
-            } catch (_) { _vWorker = null; }
-            return _vWorker;
+                    localStorage.removeItem('pe_vw_cached');
+                    _vWorker = spawnVisionWorker(true);
+                    return;
+                }
+                _vCallbacks.forEach(cb => { clearTimeout(cb.tm); cb.reject(new Error('worker crash')); });
+                _vCallbacks.clear();
+                try { w.terminate(); } catch (_) {}
+                _vWorker = null;
+            };
+            w.postMessage({ type: 'init', cfg: { seg: SEG, depth: DEPTH } });
+            return w;
         }
 
-        function callVisionWorker(payload, transfers, timeoutMs) {
-            const w = getVisionWorker();
-            if (!w) return Promise.reject(new Error('no worker'));
-            return new Promise((resolve, reject) => {
-                const id = ++_vMsgId;
-                const tm = setTimeout(() => { _vCallbacks.delete(id); reject(new Error('timeout')); }, timeoutMs);
-                _vCallbacks.set(id, { resolve, reject, tm });
-                w.postMessage({ ...payload, id }, transfers || []);
-            });
+        function getVisionWorker() {
+            if (_vWorker !== undefined) return _vWorker;
+            try { _vWorker = spawnVisionWorker(false); } catch (_) { _vWorker = null; }
+            return _vWorker;
         }
 
         window.warmOfflineAiModels = async function () {
@@ -8198,26 +8183,28 @@ WebGL не поддерживается вашим браузером|WebGL isn'
 
         syncResetAndDotsUI();
     })();
-   // ===================== ОФЛАЙН-РЕЖИМ (ФИКС ТУТОРИАЛА + ПОНЯТНАЯ УСТАНОВКА НА iOS / ANDROID) =====================
+   // ===================== ОФЛАЙН-РЕЖИМ (ПОЛУШТОРКА 50% + СВАЙП ВНИЗ + НАДЁЖНОЕ СКАЧИВАНИЕ AI) =====================
     (function () {
-        // Восстанавливаем обработчик крестика отмены кисти, если он потерялся при вставке
         const cancelDbBtn = document.getElementById('btn-cancel-db');
         if (cancelDbBtn && !cancelDbBtn.onclick) cancelDbBtn.onclick = () => closeDodgeBurn(false);
 
         const tr = s => (typeof T === 'function' ? T(s) : s);
-        const SHELL_CACHE = 'pe-shell-v1';
+        const SHELL_CACHE = 'pe-shell-v2';
         const AI_CACHE = 'pe-ai-v1';
+        const TF_CACHE = 'transformers-cache';
 
         const AI_FILES = [
-            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs', mb: 0.4 },
-            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_internal.js', mb: 0.2 },
-            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_internal.wasm', mb: 9.2 },
-            { url: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite', mb: 16.0 },
-            { url: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', mb: 0.3 },
-            { url: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3', mb: 1.5 },
-            { url: 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/config.json', mb: 0.01 },
-            { url: 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/preprocessor_config.json', mb: 0.01 },
-            { url: 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx', mb: 27.5 }
+            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs', mb: 0.4, mime: 'application/javascript; charset=utf-8', req: true },
+            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_internal.js', mb: 0.2, mime: 'application/javascript; charset=utf-8', req: true },
+            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_internal.wasm', mb: 9.2, mime: 'application/wasm', req: true },
+            { url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_nosimd_internal.js', mb: 0.2, mime: 'application/javascript; charset=utf-8', req: false },
+            { url: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite', mb: 16.0, mime: 'application/octet-stream', req: true },
+            { url: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', mb: 0.3, mime: 'application/octet-stream', req: false },
+            { url: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2', mb: 0.8, mime: 'application/javascript; charset=utf-8', req: true },
+            { url: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/ort-wasm-simd.wasm', mb: 11.0, mime: 'application/wasm', req: true },
+            { url: 'https://huggingface.co/Xenova/depth-anything-small-hf/resolve/main/config.json', mb: 0.01, mime: 'application/json', cache: TF_CACHE, req: true },
+            { url: 'https://huggingface.co/Xenova/depth-anything-small-hf/resolve/main/preprocessor_config.json', mb: 0.01, mime: 'application/json', cache: TF_CACHE, req: true },
+            { url: 'https://huggingface.co/Xenova/depth-anything-small-hf/resolve/main/onnx/model_quantized.onnx', mb: 27.2, mime: 'application/octet-stream', cache: TF_CACHE, req: true }
         ];
 
         const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
@@ -8226,16 +8213,13 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         const isMobile = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
         const isAiReady = () => localStorage.getItem('pe_ai_offline_ready') === '1';
 
-        // Определяем встроенный браузер мессенджера (где скрыта кнопка «На экран Домой»)
         const isInAppWebView = () => {
             if (isInTelegram() || isStandalone()) return false;
             const ua = navigator.userAgent || '';
             if (typeof window.TelegramWebviewProxy !== 'undefined') return true;
-            if (/Telegram|Instagram|FBAN|FBAV|Line\/|wv\)/i.test(ua)) return true;
-            return false;
+            return /Telegram|Instagram|FBAN|FBAV|Line\/|wv\)/i.test(ua);
         };
 
-        // На iOS при установке с параметрами убираем manifest, чтобы ярлык сохранил точный URL с токеном подписки
         if (isIos() && (window.__fromInstallLink || offlinePassToken)) {
             const mf = document.querySelector('link[rel="manifest"]');
             if (mf) mf.remove();
@@ -8270,31 +8254,45 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             #nav-offline-dot.busy { display: block; background: #4dd0e1; animation: offPulse 1s ease-in-out infinite; }
             #nav-offline-dot.warn { display: block; background: #ff9f0a; }
             @keyframes offPulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.35); opacity: .55; } }
-            #offline-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 460; background: #1c1c1e; border-radius: 18px 18px 0 0; box-shadow: 0 -8px 30px rgba(0,0,0,.65); padding: 0 20px calc(22px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; max-height: 85vh; overflow-y: auto; transform: translateY(105%); visibility: hidden; transition: transform .25s ease, visibility 0s .25s; }
-            #offline-sheet.open { transform: none; visibility: visible; transition: transform .25s ease; }
-            .off-head { position: sticky; top: 0; height: 38px; display: flex; justify-content: center; align-items: center; background: #1c1c1e; margin: 0 -20px; z-index: 2; }
+            #offline-backdrop { position: fixed; inset: 0; z-index: 459; background: rgba(0,0,0,.52); opacity: 0; visibility: hidden; transition: opacity .24s ease, visibility 0s .24s; }
+            #offline-backdrop.open { opacity: 1; visibility: visible; transition: opacity .24s ease; }
+            #offline-sheet {
+                position: fixed; left: 0; right: 0; bottom: 0; z-index: 460;
+                background: #1c1c1e; border-radius: 18px 18px 0 0;
+                box-shadow: 0 -8px 30px rgba(0,0,0,.65);
+                padding: 0 18px calc(18px + env(safe-area-inset-bottom, 0px));
+                box-sizing: border-box;
+                max-height: 50vh; max-height: 50dvh;
+                overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+                transform: translateY(105%); visibility: hidden;
+                transition: transform .25s cubic-bezier(.2,.8,.2,1), max-height .22s ease, visibility 0s .25s;
+                will-change: transform;
+            }
+            #offline-sheet.open { transform: translateY(0); visibility: visible; transition: transform .25s cubic-bezier(.2,.8,.2,1), max-height .22s ease; }
+            #offline-sheet.expanded { max-height: 82vh; max-height: 82dvh; }
+            .off-head { position: sticky; top: 0; height: 34px; display: flex; justify-content: center; align-items: center; background: #1c1c1e; margin: 0 -18px; z-index: 3; touch-action: none; cursor: grab; }
             .off-head i { width: 38px; height: 4px; border-radius: 2px; background: #555; }
-            .off-close { position: absolute; right: 8px; top: 3px; width: 40px; height: 32px; background: none; border: none; color: #fff; font-size: 18px; cursor: pointer; }
-            #off-cards { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
-            .off-card { background: #262629; border: 1px solid #363638; border-radius: 14px; padding: 13px 14px; }
+            .off-close { position: absolute; right: 8px; top: 1px; width: 40px; height: 32px; background: none; border: none; color: #fff; font-size: 18px; cursor: pointer; }
+            #off-cards { display: flex; flex-direction: column; gap: 9px; margin-top: 8px; }
+            .off-card { background: #262629; border: 1px solid #363638; border-radius: 13px; padding: 11px 13px; }
             .off-card.primary { border-color: #636366; background: #29292d; }
             .off-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; color: #fff; font-weight: 600; }
-            .off-sub { font-size: 12px; line-height: 1.45; color: #9a9aa0; margin-top: 5px; }
-            .off-warn { background: rgba(255,159,10,.14); border: 1px solid rgba(255,159,10,.4); color: #ffd699; border-radius: 10px; padding: 9px 11px; font-size: 12px; line-height: 1.45; margin-top: 9px; display: none; }
+            .off-sub { font-size: 12px; line-height: 1.4; color: #9a9aa0; margin-top: 4px; }
+            .off-warn { background: rgba(255,159,10,.14); border: 1px solid rgba(255,159,10,.4); color: #ffd699; border-radius: 9px; padding: 8px 10px; font-size: 11.5px; line-height: 1.4; margin-top: 7px; display: none; }
             .off-pill { font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 10px; background: #333; color: #bbb; white-space: nowrap; }
             .off-pill.ok { background: rgba(48,209,88,.18); color: #30d158; }
             .off-pill.step { background: rgba(255,255,255,.14); color: #fff; }
-            .off-bar { height: 6px; background: #3a3a3c; border-radius: 3px; overflow: hidden; margin-top: 10px; display: none; }
+            .off-bar { height: 6px; background: #3a3a3c; border-radius: 3px; overflow: hidden; margin-top: 9px; display: none; }
             .off-bar.on { display: block; }
             .off-bar > i { display: block; height: 100%; width: 0%; background: #fff; transition: width .15s linear; }
-            .off-btn { width: 100%; margin-top: 10px; border: none; border-radius: 11px; padding: 12px 14px; font-size: 13px; font-weight: 700; cursor: pointer; background: #fff; color: #000; }
+            .off-btn { width: 100%; margin-top: 9px; border: none; border-radius: 11px; padding: 11px 14px; font-size: 13px; font-weight: 700; cursor: pointer; background: #fff; color: #000; }
             .off-btn.sec { background: #343438; color: #eee; font-weight: 600; }
             .off-btn:disabled { opacity: .5; cursor: default; }
-            .off-minor { background: none; border: none; color: #8e8e93; font-size: 11px; text-decoration: underline; padding: 8px 0 0; cursor: pointer; display: none; text-align: left; }
-            .off-link { background: none; border: none; color: #ff453a; font-size: 12px; padding: 8px 0 0; cursor: pointer; display: none; }
-            .off-steps { margin: 9px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.55; color: #dcdce0; }
-            .off-steps li { margin-bottom: 6px; }
-            .off-kbd { display: inline-block; background: #3a3a3e; color: #fff; border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 700; }
+            .off-minor { background: none; border: none; color: #8e8e93; font-size: 11px; text-decoration: underline; padding: 7px 0 0; cursor: pointer; display: none; text-align: left; }
+            .off-link { background: none; border: none; color: #ff453a; font-size: 12px; padding: 7px 0 0; cursor: pointer; display: none; }
+            .off-steps { margin: 7px 0 0; padding-left: 17px; font-size: 12px; line-height: 1.45; color: #dcdce0; }
+            .off-steps li { margin-bottom: 4px; }
+            .off-kbd { display: inline-block; background: #3a3a3e; color: #fff; border-radius: 5px; padding: 1px 5px; font-size: 11px; font-weight: 700; }
         `;
         document.head.appendChild(st);
 
@@ -8328,7 +8326,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             }
             if (copied) {
                 if (typeof clipHaptic === 'function') clipHaptic();
-                if (typeof toast === 'function') toast(customMsg || tr('Ссылка скопирована! Откройте Safari или Chrome и вставьте её в адресную строку'));
+                if (typeof toast === 'function') toast(customMsg || tr('Ссылка скопирована! Вставьте её в Safari или Chrome'));
             } else {
                 prompt(tr('Скопируйте ссылку и откройте её в Safari или Chrome:'), url);
             }
@@ -8344,7 +8342,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     }));
                     localStorage.setItem('pe_vw_cached', '1');
                 }
-                // Кэшируем реальные PNG-иконки для мгновенной 1-клик установки WebAPK в Android Chrome
                 for (const sz of [192, 512]) {
                     const url = new URL(`./icon-${sz}.png`, location.href).href;
                     if (!(await shell.match(url))) {
@@ -8358,7 +8355,8 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         }
 
         if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-            navigator.serviceWorker.register('./sw.js', { scope: './' }).then(async () => {
+            navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).then(async reg => {
+                reg.update().catch(() => {});
                 await navigator.serviceWorker.ready;
                 await syncShellExtrasCache();
             }).catch(e => console.warn('SW register skipped:', e));
@@ -8374,13 +8372,13 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         if (bottomNav) bottomNav.appendChild(navBtn);
 
         const backdrop = document.createElement('div');
-        backdrop.style.cssText = 'position:fixed;inset:0;z-index:459;background:rgba(0,0,0,.55);display:none';
+        backdrop.id = 'offline-backdrop';
         const sheet = document.createElement('div');
         sheet.id = 'offline-sheet';
         sheet.innerHTML = `
-            <div class="off-head"><i></i><button class="off-close" id="off-x">✕</button></div>
-            <div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:2px">${tr('Работа без интернета')}</div>
-            <div class="off-sub" id="off-main-sub">${tr('Два коротких шага — и редактор будет открываться в самолёте или за городом без сети.')}</div>
+            <div class="off-head" id="off-drag-head"><i></i><button class="off-close" id="off-x">✕</button></div>
+            <div style="font-size:16px;font-weight:700;color:#fff">${tr('Работа без интернета')}</div>
+            <div class="off-sub" id="off-main-sub">${tr('Два коротких шага для работы в самолёте или без сети.')}</div>
 
             <div id="off-cards">
                 <div class="off-card" id="off-pwa-card">
@@ -8398,11 +8396,11 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 <div class="off-card" id="off-ai-card">
                     <div class="off-row">
                         <span id="off-ai-title">${tr('Шаг 2 из 2 · AI-модели')}</span>
-                        <span class="off-pill" id="off-ai-pill">~55 МБ</span>
+                        <span class="off-pill" id="off-ai-pill">~65 МБ</span>
                     </div>
                     <div class="off-sub" id="off-ai-desc"></div>
                     <div class="off-bar" id="off-bar"><i id="off-bar-fill"></i></div>
-                    <button class="off-btn" id="off-dl-btn">${tr('⬇ Скачать AI-модели для офлайна (~55 МБ)')}</button>
+                    <button class="off-btn" id="off-dl-btn">${tr('⬇ Скачать AI-модели для офлайна')}</button>
                     <button class="off-minor" id="off-force-dl-btn"></button>
                     <button class="off-link" id="off-clear-btn">${tr('Очистить скачанные AI-модели')}</button>
                 </div>
@@ -8474,10 +8472,9 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             aiCard.classList.toggle('primary', !installFirstMode && !ready);
 
             el('off-main-sub').textContent = (standalone && ready)
-                ? tr('Офлайн-версия полностью настроена: все пресеты и нейросети работают без сети.')
-                : tr('Два коротких шага — и редактор будет открываться в самолёте или за городом без сети.');
+                ? tr('Офлайн-версия настроена: все пресеты и AI работают без интернета.')
+                : tr('Прокрутите вниз для деталей или смахните шторку вниз, чтобы закрыть.');
 
-            // --- Шаг 1: Установка иконки ---
             pwaWarn.style.display = 'none';
             pwaBtn.style.display = 'none';
             copyBtn.style.display = 'none';
@@ -8494,15 +8491,15 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 pwaPill.textContent = tr('Сейчас');
                 pwaPill.classList.add('step');
                 pwaDesc.textContent = ios
-                    ? tr('Внутри Telegram и его встроенного браузера Apple скрывает кнопку «На экран Домой». Скопируйте ссылку ниже, откройте само приложение Safari на iPhone и вставьте её в адресную строку:')
-                    : tr('Внутри Telegram боты не запускаются без сети. Скопируйте ссылку и вставьте её в браузер Chrome (или откройте через внешнее окно и выберите «Открыть в Chrome»):');
+                    ? tr('Внутри Telegram скрыта кнопка «На экран Домой». Скопируйте ссылку и вставьте её в само приложение Safari:')
+                    : tr('Скопируйте ссылку и откройте её в приложении Chrome, чтобы вынести офлайн-иконку:');
 
                 pwaBtn.style.display = 'block';
                 pwaBtn.className = 'off-btn';
                 pwaBtn.textContent = ios ? tr('📋 Скопировать ссылку для Safari') : tr('📋 Скопировать ссылку для Chrome');
                 pwaBtn.onclick = () => copyInstallLink(ios
-                    ? tr('Скопировано! Сверните Telegram, откройте приложение Safari и вставьте ссылку')
-                    : tr('Скопировано! Сверните Telegram, откройте браузер Chrome и вставьте ссылку'));
+                    ? tr('Скопировано! Откройте приложение Safari и вставьте ссылку')
+                    : tr('Скопировано! Откройте браузер Chrome и вставьте ссылку'));
 
                 copyBtn.style.display = 'block';
                 copyBtn.textContent = tr('Или открыть окно браузера ↗');
@@ -8515,7 +8512,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
                 pwaPill.textContent = tr('1 клик');
                 pwaPill.classList.add('step');
-                pwaDesc.textContent = tr('Нажмите кнопку ниже, чтобы установить иконку Photo Editor на рабочий стол телефона, а затем откройте её:');
+                pwaDesc.textContent = tr('Нажмите кнопку ниже, чтобы добавить иконку Photo Editor на рабочий стол телефона:');
                 pwaBtn.style.display = 'block';
                 pwaBtn.className = 'off-btn';
                 pwaBtn.textContent = tr('📲 Установить на главный экран');
@@ -8530,41 +8527,38 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
                 pwaPill.textContent = 'iPhone';
                 pwaPill.classList.add('step');
-                pwaWarn.style.display = 'block';
-                pwaWarn.innerHTML = inApp
-                    ? tr('⚠️ <b>Вы открыли ссылку внутри окна Telegram!</b> Здесь кнопка «На экран Домой» вырезана системой. Нажмите <span class="off-kbd">⋯</span> вверху справа → <b>«Открыть в Safari»</b> (или значок <b>компаса 🧭</b> внизу), либо скопируйте ссылку кнопкой ниже и вставьте в приложение <b>Safari</b>.')
-                    : tr('💡 <b>Если в «Поделиться» нет кнопки «На экран Домой»:</b> проверьте, что вы не внутри окна Telegram (если в углу есть «Закрыть», <span class="off-kbd">⋯</span> или <b>компас 🧭</b> — переключитесь в само приложение <b>Safari</b>).');
-                pwaDesc.textContent = tr('Когда страница открыта в настоящем приложении Safari:');
+                if (inApp) {
+                    pwaWarn.style.display = 'block';
+                    pwaWarn.innerHTML = tr('⚠️ <b>Это встроенное окно Telegram!</b> Нажмите <span class="off-kbd">⋯</span> вверху или <b>компас 🧭</b> внизу → <b>«Открыть в Safari»</b>.');
+                }
+                pwaDesc.textContent = tr('В самом приложении Safari:');
                 pwaSteps.style.display = 'block';
                 pwaSteps.innerHTML = `
-                    <li>${tr('Нажмите кнопку <b>«Поделиться»</b> <span class="off-kbd">↑</span> в панели Safari (на новой iOS 26 сначала нажмите <span class="off-kbd">•••</span> у адресной строки → «Поделиться»).')}</li>
-                    <li>${tr('<b>Пролистните открывшееся меню вверх</b> ниже цветных иконок контактов и мессенджеров — до текстовых строк со значками, и нажмите <b>«На экран «Домой»»</b> <span class="off-kbd">⊞ +</span> → <b>«Добавить»</b>.')}</li>
-                    <li>${tr('Запустите новую иконку <b>Photo Editor</b> с экрана телефона — она сразу предложит скачать AI-модели.')}</li>`;
+                    <li>${tr('Нажмите <b>«Поделиться»</b> <span class="off-kbd">↑</span> в панели Safari (или <span class="off-kbd">•••</span> → «Поделиться»).')}</li>
+                    <li>${tr('<b>Пролистните меню вверх</b> ниже иконок мессенджеров и нажмите <b>«На экран «Домой»»</b> <span class="off-kbd">⊞ +</span> → <b>«Добавить»</b>.')}</li>
+                    <li>${tr('Откройте новую иконку <b>Photo Editor</b> на экране телефона.')}</li>`;
                 copyBtn.style.display = 'block';
-                copyBtn.textContent = tr('📋 Скопировать ссылку (для вставки в Safari)');
-                copyBtn.onclick = () => copyInstallLink(tr('Ссылка скопирована! Откройте приложение Safari и вставьте её в адресную строку'));
+                copyBtn.textContent = tr('📋 Скопировать ссылку для Safari');
+                copyBtn.onclick = () => copyInstallLink(tr('Скопировано! Вставьте ссылку в приложение Safari'));
             } else if (mobile) {
                 pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
                 pwaPill.textContent = 'Android';
                 pwaPill.classList.add('step');
                 pwaWarn.style.display = 'block';
-                pwaWarn.innerHTML = tr('⚠️ <b>Не нажимайте «Поделиться»!</b> На Android кнопки установки нет в меню «Поделиться» — она находится прямо в главном меню браузера Chrome <span class="off-kbd">⋮</span>.');
-                pwaDesc.textContent = tr('Как добавить иконку на Android:');
+                pwaWarn.innerHTML = tr('⚠️ Не ищите в «Поделиться» — кнопка установки находится в главном меню Chrome <span class="off-kbd">⋮</span>.');
                 pwaSteps.style.display = 'block';
                 pwaSteps.innerHTML = `
-                    <li>${tr('Если страница открылась внутри Telegram (рядом с адресом есть крестик ✕) — нажмите <span class="off-kbd">⋮</span> вверху справа → <b>«Открыть в Chrome»</b>.')}</li>
-                    <li>${tr('В самом <b>Chrome</b> нажмите <span class="off-kbd">⋮</span> (три точки в правом верхнем углу) и прямо в этом списке выберите <b>«Добавить на гл. экран»</b> или <b>«Установить приложение»</b>.')}</li>
-                    <li>${tr('Откройте появившуюся иконку на рабочем столе и скачайте AI-модели.')}</li>`;
+                    <li>${tr('Если вы внутри окна Telegram — нажмите <span class="off-kbd">⋮</span> вверху справа → <b>«Открыть в Chrome»</b>.')}</li>
+                    <li>${tr('В <b>Chrome</b> нажмите <span class="off-kbd">⋮</span> вверху справа → <b>«Добавить на гл. экран»</b> или <b>«Установить приложение»</b>.')}</li>`;
                 copyBtn.style.display = 'block';
                 copyBtn.textContent = tr('📋 Скопировать ссылку для Chrome');
-                copyBtn.onclick = () => copyInstallLink(tr('Ссылка скопирована! Откройте Chrome и вставьте её в адресную строку'));
+                copyBtn.onclick = () => copyInstallLink(tr('Скопировано! Вставьте ссылку в браузер Chrome'));
             } else {
                 pwaTitle.textContent = tr('Установка отдельного окна');
-                pwaPill.textContent = tr('ПК / Браузер');
-                pwaDesc.textContent = tr('Нажмите на значок установки (монитор со стрелкой) справа в адресной строке Chrome / Edge или откройте меню (⋮) → «Установить приложение».');
+                pwaPill.textContent = tr('Браузер');
+                pwaDesc.textContent = tr('Нажмите значок установки в адресной строке Chrome / Edge или меню (⋮) → «Установить приложение».');
             }
 
-            // --- Шаг 2: Скачивание AI-моделей ---
             if (!isDownloading) {
                 aiTitle.textContent = (standalone && ready) ? tr('AI-маски и 3D-глубина') : tr('Шаг 2 из 2 · AI-модели');
                 forceBtn.style.display = 'none';
@@ -8573,7 +8567,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     const mb = await getStorageMB();
                     aiPill.textContent = '✓ ' + tr('Скачано');
                     aiPill.className = 'off-pill ok';
-                    aiDesc.textContent = tr('Нейросети распознавания человека, кожи и глубины сохранены в памяти и работают без интернета') + (mb ? ` (${mb} МБ).` : '.');
+                    aiDesc.textContent = tr('Нейросети сохранены в памяти и работают без интернета') + (mb ? ` (${mb} МБ).` : '.');
                     dlBtn.style.display = installFirstMode ? 'none' : 'block';
                     dlBtn.textContent = tr('Проверить / обновить модели');
                     dlBtn.className = 'off-btn sec';
@@ -8582,25 +8576,23 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 } else if (installFirstMode) {
                     aiPill.textContent = tr('После Шага 1');
                     aiPill.className = 'off-pill';
-                    aiDesc.textContent = inTg
-                        ? tr('Память Telegram и браузера разделена. Чтобы не качать 55 МБ дважды, нажмите кнопку скачивания уже внутри новой иконки на экране «Домой».')
-                        : tr('Сначала добавьте иконку на экран «Домой» (Шаг 1 выше). При первом запуске иконки это окно откроется само для загрузки моделей (~55 МБ).');
+                    aiDesc.textContent = tr('Чтобы не скачивать ~65 МБ дважды, загрузите модели уже внутри новой иконки на экране «Домой».');
                     dlBtn.style.display = 'none';
                     clrBtn.style.display = 'none';
                     if (navigator.onLine) {
                         forceBtn.style.display = 'inline-block';
                         forceBtn.textContent = inTg
-                            ? tr('Ускорить AI только внутри Telegram? Скачать сюда (~55 МБ)')
-                            : tr('Скачать только в этот браузер без иконки (~55 МБ)');
+                            ? tr('Скачать кэш AI прямо в Telegram (~65 МБ)')
+                            : tr('Скачать только в этот браузер без иконки (~65 МБ)');
                     }
                 } else {
-                    aiPill.textContent = '~55 МБ';
+                    aiPill.textContent = '~65 МБ';
                     aiPill.className = 'off-pill step';
                     aiDesc.textContent = navigator.onLine
-                        ? tr('Скачайте один раз как музыку — умная вспышка, маска человека и 3D-глубина будут работать в полном авиарежиме.')
-                        : tr('Нет сети: базовый редактор работает, но для первой загрузки AI-моделей включите интернет.');
+                        ? tr('Скачайте один раз как музыку — умная вспышка, маска человека и 3D-глубина будут работать без сети.')
+                        : tr('Для первой загрузки AI-моделей включите интернет.');
                     dlBtn.style.display = 'block';
-                    dlBtn.textContent = tr('⬇ Скачать AI-модели для офлайна (~55 МБ)');
+                    dlBtn.textContent = tr('⬇ Скачать AI-модели для офлайна (~65 МБ)');
                     dlBtn.className = 'off-btn';
                     dlBtn.disabled = !navigator.onLine;
                     clrBtn.style.display = 'none';
@@ -8608,8 +8600,54 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             }
         }
 
+        function setSwBypass(active) {
+            try {
+                if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+                    navigator.serviceWorker.controller.postMessage({ type: 'PE_BYPASS_AI', active, ms: 180000 });
+                }
+            } catch (_) {}
+        }
+
+        async function fetchItemBuffer(item, onChunk) {
+            let lastErr = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const res = await fetch(item.url, { mode: 'cors', credentials: 'omit' });
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    const ct = item.mime || res.headers.get('Content-Type') || 'application/octet-stream';
+                    if (res.body && res.body.getReader) {
+                        const reader = res.body.getReader();
+                        const chunks = [];
+                        let recLen = 0;
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            chunks.push(value);
+                            recLen += value.byteLength;
+                            onChunk(recLen);
+                        }
+                        const merged = new Uint8Array(recLen);
+                        let off = 0;
+                        for (const ch of chunks) { merged.set(ch, off); off += ch.byteLength; }
+                        return { buffer: merged.buffer, byteLength: recLen, contentType: ct };
+                    }
+                    const buf = await res.arrayBuffer();
+                    onChunk(buf.byteLength);
+                    return { buffer: buf, byteLength: buf.byteLength, contentType: ct };
+                } catch (e) {
+                    lastErr = e;
+                    if (attempt === 0) await new Promise(r => setTimeout(r, 400));
+                }
+            }
+            throw lastErr;
+        }
+
         async function downloadAiModels() {
             if (isDownloading || !navigator.onLine) return;
+            if (!('caches' in window)) {
+                if (typeof toast === 'function') toast(tr('Хранилище кэша недоступно (выключите режим Инкогнито)'));
+                return;
+            }
             isDownloading = true;
             const dlBtn = el('off-dl-btn'), forceBtn = el('off-force-dl-btn'), bar = el('off-bar'), fill = el('off-bar-fill'), desc = el('off-ai-desc');
             dlBtn.style.display = 'block';
@@ -8626,56 +8664,48 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     try { await navigator.storage.persist(); } catch (_) {}
                 }
                 await syncShellExtrasCache();
+                setSwBypass(true);
+
                 const aiCache = await caches.open(AI_CACHE);
+                const tfCache = await caches.open(TF_CACHE);
                 const totalExpectedBytes = AI_FILES.reduce((s, f) => s + f.mb * 1024 * 1024, 0);
                 let downloadedBytes = 0;
 
                 for (let i = 0; i < AI_FILES.length; i++) {
                     const item = AI_FILES[i];
-                    const existing = await aiCache.match(item.url);
+                    const targetCache = item.cache === TF_CACHE ? tfCache : aiCache;
+                    const existing = (await targetCache.match(item.url)) || (await aiCache.match(item.url));
                     if (existing) {
                         downloadedBytes += item.mb * 1024 * 1024;
-                        fill.style.width = Math.min(88, Math.round((downloadedBytes / totalExpectedBytes) * 88)) + '%';
+                        fill.style.width = Math.min(90, Math.round((downloadedBytes / totalExpectedBytes) * 90)) + '%';
                         continue;
                     }
 
-                    const res = await fetch(item.url, { mode: 'cors', credentials: 'omit' });
-                    if (!res.ok) continue;
-
-                    const contentType = res.headers.get('Content-Type') || 'application/octet-stream';
-                    if (res.body && res.body.getReader) {
-                        const reader = res.body.getReader();
-                        const chunks = [];
-                        let recLen = 0;
-                        while (true) {
-                            const { done, value } = await reader.read();
-                            if (done) break;
-                            chunks.push(value);
-                            recLen += value.byteLength;
+                    try {
+                        const { buffer, byteLength, contentType } = await fetchItemBuffer(item, recLen => {
                             const curTotal = downloadedBytes + recLen;
-                            const pct = Math.min(88, Math.max(3, Math.round((curTotal / totalExpectedBytes) * 88)));
+                            const pct = Math.min(90, Math.max(3, Math.round((curTotal / totalExpectedBytes) * 90)));
                             fill.style.width = pct + '%';
                             desc.textContent = `${tr('Скачивание моделей')}: ${(curTotal / (1024 * 1024)).toFixed(1)} МБ (${pct}%)`;
-                        }
-                        const merged = new Uint8Array(recLen);
-                        let off = 0;
-                        for (const ch of chunks) { merged.set(ch, off); off += ch.byteLength; }
-                        downloadedBytes += recLen;
-                        await aiCache.put(item.url, new Response(merged.buffer, {
+                        });
+                        downloadedBytes += byteLength;
+                        await targetCache.put(item.url, new Response(buffer, {
                             status: 200,
-                            headers: { 'Content-Type': contentType, 'Content-Length': String(recLen) }
+                            headers: { 'Content-Type': contentType }
                         }));
-                    } else {
-                        const buf = await res.arrayBuffer();
-                        downloadedBytes += buf.byteLength;
-                        await aiCache.put(item.url, new Response(buf, { status: 200, headers: { 'Content-Type': contentType } }));
+                    } catch (fileErr) {
+                        if (item.req) {
+                            const host = new URL(item.url).hostname;
+                            throw new Error(host + ': ' + ((fileErr && fileErr.message) || 'network error'));
+                        }
                     }
                 }
 
-                fill.style.width = '92%';
-                desc.textContent = tr('Компиляция и проверка офлайн-движка (почти готово)…');
+                setSwBypass(false);
+                fill.style.width = '94%';
+                desc.textContent = tr('Проверка офлайн-движка…');
                 if (typeof window.warmOfflineAiModels === 'function') {
-                    await window.warmOfflineAiModels();
+                    try { await window.warmOfflineAiModels(); } catch (wErr) { console.warn('Warmup non-fatal:', wErr); }
                 }
 
                 fill.style.width = '100%';
@@ -8683,8 +8713,10 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 if (typeof toast === 'function') toast(tr('Готово! Все функции и AI работают без интернета'));
                 if (typeof clipHaptic === 'function') clipHaptic();
             } catch (err) {
+                setSwBypass(false);
                 console.warn('Offline download error:', err);
-                if (typeof toast === 'function') toast(tr('Не удалось докачать модели. Проверьте сеть и попробуйте снова.'));
+                const detail = (err && err.message) ? ` (${err.message})` : '';
+                if (typeof toast === 'function') toast(tr('Не удалось докачать модели') + detail);
             } finally {
                 isDownloading = false;
                 setTimeout(() => { bar.classList.remove('on'); fill.style.width = '0%'; refreshOfflineUI(); }, 450);
@@ -8694,7 +8726,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         async function clearAiModels() {
             try {
                 await caches.delete(AI_CACHE);
-                await caches.delete('transformers-cache');
+                await caches.delete(TF_CACHE);
                 localStorage.removeItem('pe_ai_offline_ready');
                 if (typeof toast === 'function') toast(tr('Офлайн-кэш AI очищен'));
             } catch (_) {}
@@ -8712,14 +8744,134 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         function openOfflineSheet() {
             dismissWalkthroughIfOpen();
             refreshOfflineUI();
-            backdrop.style.display = 'block';
+            sheet.style.transition = '';
+            sheet.style.transform = '';
+            backdrop.style.transition = '';
+            backdrop.style.opacity = '';
+            sheet.classList.remove('expanded'); // всегда открывается наполовину (50dvh)
+            sheet.scrollTop = 0;
+            backdrop.classList.add('open');
             sheet.classList.add('open');
         }
         function closeOfflineSheet() {
-            sheet.classList.remove('open');
-            backdrop.style.display = 'none';
+            void sheet.offsetHeight;
+            sheet.style.transition = '';
+            sheet.style.transform = '';
+            backdrop.style.transition = '';
+            backdrop.style.opacity = '';
+            sheet.classList.remove('open', 'expanded');
+            backdrop.classList.remove('open');
         }
         window.openOfflineSheet = openOfflineSheet;
+
+        // --- Свайп вниз для закрытия шторки (и потянуть за полоску вверх для раскрытия до 82%) ---
+        (function bindSheetSwipe() {
+            const headEl = el('off-drag-head');
+            let active = false, dragging = false, fromHead = false;
+            let startY = 0, startX = 0, lastY = 0, startTime = 0;
+
+            function onStart(y, x, target) {
+                if (!sheet.classList.contains('open')) return;
+                if (target && target.closest && target.closest('#off-x')) return;
+                fromHead = Boolean(headEl && headEl.contains(target));
+                if (!fromHead && sheet.scrollTop > 2) return;
+                active = true;
+                dragging = false;
+                startY = lastY = y;
+                startX = x;
+                startTime = Date.now();
+            }
+
+            function onMove(y, x, ev) {
+                if (!active) return;
+                const dy = y - startY;
+                const dx = x - startX;
+
+                if (!dragging) {
+                    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8) { active = false; return; }
+                    if (dy > 6 && (fromHead || sheet.scrollTop <= 0)) {
+                        dragging = true;
+                        sheet.style.transition = 'none';
+                        backdrop.style.transition = 'none';
+                    } else if (fromHead && dy < -10) {
+                        dragging = true;
+                    } else if (!fromHead && dy < -6) {
+                        active = false; // обычный скролл контента вниз внутри полушторки
+                        return;
+                    } else {
+                        return;
+                    }
+                }
+
+                lastY = y;
+                if (ev && ev.cancelable) ev.preventDefault();
+
+                if (dy > 0) {
+                    sheet.style.transform = `translateY(${dy}px)`;
+                    backdrop.style.opacity = String(Math.max(0, 1 - dy / 280));
+                } else if (fromHead && dy < -35) {
+                    sheet.classList.add('expanded');
+                }
+            }
+
+            function onEnd() {
+                if (!active) return;
+                const wasDragging = dragging;
+                active = false;
+                dragging = false;
+                if (!wasDragging) return;
+
+                const dy = lastY - startY;
+                const dt = Math.max(1, Date.now() - startTime);
+                const vel = dy / dt; // px/ms
+
+                if (dy > 75 || (dy > 28 && vel > 0.42)) {
+                    if (sheet.classList.contains('expanded') && dy < 150 && vel <= 0.65) {
+                        // Если была раскрыта на 82% — короткий свайп возвращает в полузакрытый режим 50%
+                        void sheet.offsetHeight;
+                        sheet.style.transition = '';
+                        sheet.style.transform = '';
+                        backdrop.style.transition = '';
+                        backdrop.style.opacity = '';
+                        sheet.classList.remove('expanded');
+                    } else {
+                        closeOfflineSheet();
+                    }
+                } else {
+                    void sheet.offsetHeight;
+                    sheet.style.transition = '';
+                    sheet.style.transform = '';
+                    backdrop.style.transition = '';
+                    backdrop.style.opacity = '';
+                }
+            }
+
+            sheet.addEventListener('touchstart', e => {
+                if (e.touches.length !== 1) return;
+                onStart(e.touches[0].clientY, e.touches[0].clientX, e.target);
+            }, { passive: true });
+            sheet.addEventListener('touchmove', e => {
+                if (!active || e.touches.length !== 1) return;
+                onMove(e.touches[0].clientY, e.touches[0].clientX, e);
+            }, { passive: false });
+            sheet.addEventListener('touchend', onEnd);
+            sheet.addEventListener('touchcancel', onEnd);
+
+            // Поддержка мыши на ПК / Telegram Desktop (за шапку шторки)
+            if (headEl) {
+                headEl.addEventListener('pointerdown', e => {
+                    if (e.pointerType === 'touch') return;
+                    onStart(e.clientY, e.clientX, e.target);
+                    if (active) headEl.setPointerCapture(e.pointerId);
+                });
+                headEl.addEventListener('pointermove', e => {
+                    if (e.pointerType === 'touch' || !active) return;
+                    onMove(e.clientY, e.clientX, e);
+                });
+                headEl.addEventListener('pointerup', e => { if (e.pointerType !== 'touch') onEnd(); });
+                headEl.addEventListener('pointercancel', e => { if (e.pointerType !== 'touch') onEnd(); });
+            }
+        })();
 
         navBtn.addEventListener('click', e => { e.stopPropagation(); openOfflineSheet(); });
         el('off-x').addEventListener('click', closeOfflineSheet);
@@ -8744,7 +8896,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             setTimeout(openOfflineSheet, 180);
         }
 
-        // --- Финальный шаг в туториале #wt БЕЗ MutationObserver (без зависания на шаге FX) ---
+        // --- Финальный шаг в туториале #wt ---
         const wtIc = document.getElementById('wt-ic');
         const wtT = document.getElementById('wt-t');
         const wtD = document.getElementById('wt-d');
@@ -8773,7 +8925,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 }
             }
 
-            // Перехватываем клик на уровне window (раньше всех обработчиков #wt)
             window.addEventListener('click', e => {
                 if (!wt.classList.contains('on')) return;
                 const btn = e.target && e.target.closest && e.target.closest('#wt button');
@@ -8789,13 +8940,11 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 }
 
                 if (btn.id !== 'wt-next') {
-                    // Нажата кнопка «Пропустить» / закрытие
                     onOffStep = false;
                     return;
                 }
 
                 if (onOffStep) {
-                    // Мы уже на слайде «Работа без интернета» и нажали «Готово» -> даём родному коду штатно закрыть туториал
                     onOffStep = false;
                     setTimeout(() => wt.classList.remove('on'), 0);
                     return;
@@ -8804,12 +8953,10 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
                 const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
                 if (!isLastOrig) {
-                    // Обычный переход между родными шагами (Пресеты -> Инструменты -> FX)
                     requestAnimationFrame(syncTutorialUI);
                     return;
                 }
 
-                // Пользователь нажал «Далее» на последнем родном шаге (FX) -> показываем слайд про офлайн
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 e.stopPropagation();
@@ -8827,7 +8974,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                 wtNext.textContent = tr('Готово');
             }, true);
 
-            // Обновляем точки при любом обычном клике, если туториал открыт заново
             window.addEventListener('click', () => {
                 if (wt.classList.contains('on') && !onOffStep) requestAnimationFrame(syncTutorialUI);
             }, false);
