@@ -1411,153 +1411,601 @@
             // skin is mostly face / hands → the body sits a little lower than the skin centroid
             return { cx: cl(mu, 0.12, 0.88), cy: cl(1 - (mv + 0.09), 0.12, 0.88), rx: cl(sx * 2.6 + 0.13, 0.2, 0.6), ry: cl(sy * 2.6 + 0.28, 0.3, 0.7), conf };
         }
-        // ---- REAL PERSON SEGMENTATION: MediaPipe Image Segmenter, runs on the phone (WASM) — photos never leave the device ----
+        // ---- REAL PERSON SEGMENTATION (Multiclass + RGB Guided Filter) & 16-BIT DEPTH IN WEB WORKER ----
         const SEG = {
             enabled: true,
-            // ► for stability you can self-host these on GitHub Pages: copy the files into your repo and point the URLs at them
             bundle: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
             wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
+            modelMulti: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',
             model: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite',
-            invert: false,        // flip to true if the person/background ever come out swapped
-            lo: 0.4, hi: 0.8,     // person probability → matte ramp
-            soft: 5, passes: 3,   // px at 512: Gaussian-like blur of the matte (edge gradient ≈ 14 px wide)
-            remapLo: 0.3, remapHi: 0.95,   // then re-cut so the gradient sits mostly INSIDE the person: smooth, even, and no glow outside the silhouette
-            maxSide: 512,         // the photo is downscaled to this before segmentation
-            timeoutMs: 25000      // still loading after this → fall back to the skin detector for this photo
+            invert: false,
+            maxSide: 512,
+            timeoutMs: 30000
         };
-        let _seg = { key: '', status: 'idle', subj: null, depth: 'idle', pm: null }, _segmenter = null, _segLoad = null, _maskId = 0;
-        function loadSegmenter() {
-            if (_segmenter) return Promise.resolve(_segmenter);
-            if (_segLoad) return _segLoad;
-            _segLoad = (async () => {
-                const mod = await (new Function('u', 'return import(u)'))(SEG.bundle);      // created at run time: an old webview can't break the app's parsing
-                const fileset = await mod.FilesetResolver.forVisionTasks(SEG.wasm);
-                _segmenter = await mod.ImageSegmenter.createFromOptions(fileset, {
-                    baseOptions: { modelAssetPath: SEG.model, delegate: 'CPU' },      // CPU/WASM: works in every Telegram webview
-                    runningMode: 'IMAGE', outputCategoryMask: false, outputConfidenceMasks: true
-                });
-                return _segmenter;
-            })().catch(err => { _segLoad = null; throw err; });                      // a later photo may retry
-            return _segLoad;
-        }
-        // person probability 0…1 whatever the model's mask layout is (single person mask, background+person, or multiclass)
-        function personProb(res, labels, invert) {
-            const ms = res.confidenceMasks || []; if (!ms.length) return null;
-            const w = ms[0].width, h = ms[0].height, idx = labels.findIndex(l => /person|foreground/i.test(l));
-            let prob;
-            if (idx >= 0 && ms[idx]) prob = Float32Array.from(ms[idx].getAsFloat32Array());
-            else if (ms.length >= 2) { const bg = ms[0].getAsFloat32Array(); prob = new Float32Array(bg.length); for (let i = 0; i < bg.length; i++) prob[i] = 1 - bg[i]; }
-            else { const m = ms[0].getAsFloat32Array(), isBg = labels.length && /background/i.test(labels[0]); prob = new Float32Array(m.length); for (let i = 0; i < m.length; i++) prob[i] = isBg ? 1 - m[i] : m[i]; }
-            if (invert) for (let i = 0; i < prob.length; i++) prob[i] = 1 - prob[i];
-            return { prob, w, h };
-        }
-        function boxBlur(a, w, h, r) {                                                // separable box blur, in place
-            const t = new Float32Array(a.length), n = 2 * r + 1, cl = (v, hi) => v < 0 ? 0 : v > hi ? hi : v;
-            for (let y = 0; y < h; y++) { let s = 0; for (let x = -r; x <= r; x++) s += a[y * w + cl(x, w - 1)]; for (let x = 0; x < w; x++) { t[y * w + x] = s / n; s += a[y * w + cl(x + r + 1, w - 1)] - a[y * w + cl(x - r, w - 1)]; } }
-            for (let x = 0; x < w; x++) { let s = 0; for (let y = -r; y <= r; y++) s += t[cl(y, h - 1) * w + x]; for (let y = 0; y < h; y++) { a[y * w + x] = s / n; s += t[cl(y + r + 1, h - 1) * w + x] - t[cl(y - r, h - 1) * w + x]; } }
-        }
-        // probability map → soft subject matte (bottom-up bytes for GL) + where the person is
-        function subjectFromMask(prob, w, h, aspect) {
-            const N = w * h, m = new Float32Array(N), cl = (x, a, b) => Math.max(a, Math.min(b, x));
-            for (let i = 0; i < N; i++) { const t = cl((prob[i] - SEG.lo) / (SEG.hi - SEG.lo), 0, 1); m[i] = t * t * (3 - 2 * t); }
-            let cnt = 0, su = 0, sv = 0;
-            for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (m[j * w + i] > 0.5) { cnt++; su += (i + 0.5) / w; sv += (j + 0.5) / h; }
-            if (cnt / N < 0.004) return null;                                         // nobody in the frame
-            const mu = su / cnt, mv = sv / cnt; let vu = 0, vv = 0;
-            for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (m[j * w + i] > 0.5) { vu += Math.pow((i + 0.5) / w - mu, 2); vv += Math.pow((j + 0.5) / h - mv, 2); }
-            const sx = Math.sqrt(vu / cnt) * aspect, sy = Math.sqrt(vv / cnt), frac = cnt / N;
-            for (let n = 0; n < SEG.passes; n++) boxBlur(m, w, h, SEG.soft);            // smooth, even gradient at the edge
-            for (let i = 0; i < N; i++) { const t = cl((m[i] - SEG.remapLo) / (SEG.remapHi - SEG.remapLo), 0, 1); m[i] = t * t * (3 - 2 * t); }
-            return {
-                subj: { cx: cl(mu, 0.1, 0.9), cy: cl(1 - mv + 0.05, 0.1, 0.9), rx: cl(sx * 2.2 + 0.1, 0.2, 0.6), ry: cl(sy * 2.2 + 0.1, 0.3, 0.7), conf: cl((frac - 0.003) / 0.012, 0, 1), seg: true },
-                pm: m, w, h
-            };
-        }
-        // ---- 3rd MASK: FIRST PLAN (objects about as near the camera as the person), from an on-device monocular depth model ----
         const DEPTH = {
             enabled: true,
-            lib: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',      // transformers.js (ONNX runtime in WASM)
-            model: 'Xenova/depth-anything-small-hf',                              // quantised, ~27 MB, downloaded once and cached
+            libV3: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3',
+            modelV2: 'onnx-community/depth-anything-v2-small',
+            lib: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
+            model: 'Xenova/depth-anything-small-hf',
             timeoutMs: 120000
         };
-        let _depthPipe = null, _depthLoad = null;
-        function loadDepth() {
-            if (_depthPipe) return Promise.resolve(_depthPipe);
-            if (_depthLoad) return _depthLoad;
-            _depthLoad = (async () => {
-                const tf = await (new Function('u', 'return import(u)'))(DEPTH.lib);
-                tf.env.allowLocalModels = false;
-                _depthPipe = await tf.pipeline('depth-estimation', DEPTH.model);
-                return _depthPipe;
-            })().catch(err => { _depthLoad = null; throw err; });
-            return _depthLoad;
-        }
-        // 3x3 min / max filter (separable), in place
-        function morph3(a, w, h, max) {
-            const t = new Float32Array(a.length), pick = (v, p, q) => max ? Math.max(v, p, q) : Math.min(v, p, q);
-            for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = y * w + x, v = a[k]; t[k] = pick(v, x > 0 ? a[k - 1] : v, x < w - 1 ? a[k + 1] : v); }
-            for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = y * w + x, v = t[k]; a[k] = pick(v, y > 0 ? t[k - w] : v, y < h - 1 ? t[k + w] : v); }
-        }
-        // depth map + person matte → (rel) depth relative to the person, used for the inverse-square flash falloff,
-        // and (F) a soft "first plan" matte kept for the effects mask. Returns { rel, F } or null when depth is unusable.
-        function firstPlanFromDepth(data, dw, dh, ch, pm, w, h, subj) {
-            const N = w * h, d = new Float32Array(N), cl = (x, a, b) => Math.max(a, Math.min(b, x));
-            for (let y = 0; y < h; y++) { const sy = Math.min(dh - 1, (y * dh / h) | 0); for (let x = 0; x < w; x++) d[y * w + x] = data[(sy * dw + Math.min(dw - 1, (x * dw / w) | 0)) * ch]; }
-            const smp = []; for (let i = 0; i < N; i += 7) smp.push(d[i]); smp.sort((a, b) => a - b);
-            const lo = smp[Math.floor(smp.length * 0.02)], hi = smp[Math.floor(smp.length * 0.98)];
-            if (!(hi - lo > 1e-6)) return null;
-            for (let i = 0; i < N; i++) d[i] = cl((d[i] - lo) / (hi - lo), 0, 1);       // 0 = far … 1 = nearest (Depth Anything: near = large)
-            const inn = [], out = [];
-            for (let i = 0; i < N; i += 3) { if (pm[i] > 0.6) inn.push(d[i]); else if (pm[i] < 0.05) out.push(d[i]); }
-            if (inn.length < 30 || out.length < 30) return null;
-            inn.sort((a, b) => a - b); out.sort((a, b) => a - b);
-            const mi = inn[inn.length >> 1], mo = out[out.length >> 1], qLo = inn[Math.floor(inn.length * 0.25)];
-            if (mi - mo < 0.08) return null;                                           // flat map, or the person is not nearer than the rest: person-only flash
-            const dref = Math.max(0.15, 0.5 * mi + 0.5 * qLo);                          // the person's depth (robust to an outstretched arm)
-            // depth relative to the person (1 = same depth, > 1 nearer). Inside the silhouette it never drops below 85% of the person's depth,
-            // so a few pixels of depth/matte misalignment can't leave a dark fringe around the person. Stored as rel / 1.5.
-            const rel = new Float32Array(N);
-            for (let i = 0; i < N; i++) rel[i] = cl(Math.max(d[i], pm[i] * 0.85 * dref) / dref, 0, 1.5) / 1.5;
-            for (let n = 0; n < 2; n++) boxBlur(rel, w, h, 3);                          // calm depth-model noise
-            // soft first-plan matte (effects mask): things about as near as the person, but not the person
-            const F = new Float32Array(N);
-            for (let i = 0; i < N; i++) { const t = cl((d[i] / dref - 0.5) / 0.3, 0, 1); F[i] = t * t * (3 - 2 * t); }
-            const pd = Float32Array.from(pm); for (let n = 0; n < 3; n++) morph3(pd, w, h, true);      // not the person, nor the blurry depth band around the silhouette
-            for (let i = 0; i < N; i++) F[i] *= 1 - cl(pd[i] * 2, 0, 1);
-            for (let n = 0; n < 4; n++) morph3(F, w, h, false);                                       // opening: thin slivers disappear, real objects stay
-            for (let n = 0; n < 4; n++) morph3(F, w, h, true);
-            const cx = subj.cx * w, cy = (1 - subj.cy) * h;
-            for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const t = cl((Math.hypot((x - cx) / h, (y - cy) / h) - 0.6) / 0.7, 0, 1); F[y * w + x] *= 1 - t * t * (3 - 2 * t); }
-            for (let n = 0; n < 3; n++) boxBlur(F, w, h, 6);
-            let sum = 0; for (let i = 0; i < N; i++) sum += F[i];
-            return { rel, F: sum / N < 0.004 ? null : F };
-        }
-        // matte as one RGBA texture, stored bottom-up for GL:  R = person · G = depth relative to the person (÷1.5) · B = spare · A = first plan
-        // no depth yet → G = person × (1 / 1.5), i.e. "person at its own depth, everything else far", the old person-only flash
-        function buildMatte(pm, fp, w, h, rel) {
-            const data = new Uint8Array(w * h * 4);
-            for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-                const k = j * w + i, o = ((h - 1 - j) * w + i) * 4;
-                data[o] = Math.round(255 * pm[k]);
-                data[o + 1] = Math.round(255 * (rel ? rel[k] : pm[k] * (1 / 1.5)));
-                data[o + 3] = fp ? Math.round(255 * fp[k]) : 0;
+
+        // Единое ядро обработки: одинаково работает и внутри Web Worker, и в fallback-режиме главного потока
+        function createVisionCore(CFG) {
+            const importMod = u => (new Function('u', 'return import(u)'))(u);
+            const cl = (x, a, b) => x < a ? a : x > b ? b : x;
+            const sstep = (e0, e1, x) => { const t = cl((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+
+            function boxMean(src, w, h, r) {
+                const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+                const clampIdx = (v, hi) => v < 0 ? 0 : v > hi ? hi : v;
+                const inv = 1 / (2 * r + 1);
+                for (let y = 0; y < h; y++) {
+                    const row = y * w;
+                    let s = 0;
+                    for (let k = -r; k <= r; k++) s += src[row + clampIdx(k, w - 1)];
+                    for (let x = 0; x < w; x++) {
+                        tmp[row + x] = s * inv;
+                        s += src[row + clampIdx(x + r + 1, w - 1)] - src[row + clampIdx(x - r, w - 1)];
+                    }
+                }
+                for (let x = 0; x < w; x++) {
+                    let s = 0;
+                    for (let k = -r; k <= r; k++) s += tmp[clampIdx(k, h - 1) * w + x];
+                    for (let y = 0; y < h; y++) {
+                        out[y * w + x] = s * inv;
+                        s += tmp[clampIdx(y + r + 1, h - 1) * w + x] - tmp[clampIdx(y - r, h - 1) * w + x];
+                    }
+                }
+                return out;
             }
-            return { w, h, data };
+
+            function resample2D(src, sw, sh, dw, dh) {
+                if (sw === dw && sh === dh) return src instanceof Float32Array ? new Float32Array(src) : Float32Array.from(src);
+                const out = new Float32Array(dw * dh);
+                for (let y = 0; y < dh; y++) {
+                    const gy = cl((y + 0.5) * sh / dh - 0.5, 0, sh - 1);
+                    const y0 = gy | 0, y1 = Math.min(sh - 1, y0 + 1), fy = gy - y0;
+                    const r0 = y0 * sw, r1 = y1 * sw, ro = y * dw;
+                    for (let x = 0; x < dw; x++) {
+                        const gx = cl((x + 0.5) * sw / dw - 0.5, 0, sw - 1);
+                        const x0 = gx | 0, x1 = Math.min(sw - 1, x0 + 1), fx = gx - x0;
+                        const v00 = src[r0 + x0], v10 = src[r0 + x1], v01 = src[r1 + x0], v11 = src[r1 + x1];
+                        out[ro + x] = (v00 + (v10 - v00) * fx) * (1 - fy) + (v01 + (v11 - v01) * fx) * fy;
+                    }
+                }
+                return out;
+            }
+
+            // Fast Color Guided Filter (3x3 RGB covariance на полуразмере + попиксельная реконструкция по полному RGB)
+            function createGuidedFilter(rgba, w, h) {
+                const N = w * h, inv255 = 1 / 255;
+                const Ir = new Float32Array(N), Ig = new Float32Array(N), Ib = new Float32Array(N);
+                for (let k = 0; k < N; k++) {
+                    const o = k * 4;
+                    Ir[k] = rgba[o] * inv255;
+                    Ig[k] = rgba[o + 1] * inv255;
+                    Ib[k] = rgba[o + 2] * inv255;
+                }
+                const sw = Math.max(16, w >> 1), sh = Math.max(16, h >> 1), SN = sw * sh;
+                const sr = resample2D(Ir, w, h, sw, sh), sg = resample2D(Ig, w, h, sw, sh), sb = resample2D(Ib, w, h, sw, sh);
+                const srr = new Float32Array(SN), srg = new Float32Array(SN), srb = new Float32Array(SN);
+                const sgg = new Float32Array(SN), sgb = new Float32Array(SN), sbb = new Float32Array(SN);
+                for (let i = 0; i < SN; i++) {
+                    const r = sr[i], g = sg[i], b = sb[i];
+                    srr[i] = r * r; srg[i] = r * g; srb[i] = r * b;
+                    sgg[i] = g * g; sgb[i] = g * b; sbb[i] = b * b;
+                }
+                const solvers = {};
+                function getSolver(rSub, eps) {
+                    const key = rSub + ':' + eps;
+                    if (solvers[key]) return solvers[key];
+                    const mr = boxMean(sr, sw, sh, rSub), mg = boxMean(sg, sw, sh, rSub), mb = boxMean(sb, sw, sh, rSub);
+                    const mrr = boxMean(srr, sw, sh, rSub), mrg = boxMean(srg, sw, sh, rSub), mrb = boxMean(srb, sw, sh, rSub);
+                    const mgg = boxMean(sgg, sw, sh, rSub), mgb = boxMean(sgb, sw, sh, rSub), mbb = boxMean(sbb, sw, sh, rSub);
+                    const irr = new Float32Array(SN), irg = new Float32Array(SN), irb = new Float32Array(SN);
+                    const igg = new Float32Array(SN), igb = new Float32Array(SN), ibb = new Float32Array(SN);
+                    for (let i = 0; i < SN; i++) {
+                        const a = Math.max(0, mrr[i] - mr[i] * mr[i]) + eps;
+                        const b = Math.max(0, mgg[i] - mg[i] * mg[i]) + eps;
+                        const c = Math.max(0, mbb[i] - mb[i] * mb[i]) + eps;
+                        const d = mrg[i] - mr[i] * mg[i], e = mrb[i] - mr[i] * mb[i], f = mgb[i] - mg[i] * mb[i];
+                        const c00 = b * c - f * f, c01 = e * f - d * c, c02 = d * f - b * e;
+                        const c11 = a * c - e * e, c12 = d * e - a * f, c22 = a * b - d * d;
+                        const det = a * c00 + d * c01 + e * c02;
+                        const inv = det > 1e-12 ? 1 / det : 0;
+                        irr[i] = c00 * inv; irg[i] = c01 * inv; irb[i] = c02 * inv;
+                        igg[i] = c11 * inv; igb[i] = c12 * inv; ibb[i] = c22 * inv;
+                    }
+                    return (solvers[key] = { mr, mg, mb, irr, irg, irb, igg, igb, ibb });
+                }
+                return {
+                    Ir, Ig, Ib,
+                    filter(pSrc, pw, ph, rSub, eps) {
+                        const S = getSolver(rSub, eps);
+                        const sp = (pw === sw && ph === sh) ? pSrc : resample2D(pSrc, pw, ph, sw, sh);
+                        const pr = new Float32Array(SN), pg = new Float32Array(SN), pb = new Float32Array(SN);
+                        for (let i = 0; i < SN; i++) { const v = sp[i]; pr[i] = sr[i] * v; pg[i] = sg[i] * v; pb[i] = sb[i] * v; }
+                        const mp = boxMean(sp, sw, sh, rSub);
+                        const mrp = boxMean(pr, sw, sh, rSub), mgp = boxMean(pg, sw, sh, rSub), mbp = boxMean(pb, sw, sh, rSub);
+                        let ar = new Float32Array(SN), ag = new Float32Array(SN), ab = new Float32Array(SN), b0 = new Float32Array(SN);
+                        for (let i = 0; i < SN; i++) {
+                            const crp = mrp[i] - S.mr[i] * mp[i], cgp = mgp[i] - S.mg[i] * mp[i], cbp = mbp[i] - S.mb[i] * mp[i];
+                            const Ar = S.irr[i] * crp + S.irg[i] * cgp + S.irb[i] * cbp;
+                            const Ag = S.irg[i] * crp + S.igg[i] * cgp + S.igb[i] * cbp;
+                            const Ab = S.irb[i] * crp + S.igb[i] * cgp + S.ibb[i] * cbp;
+                            ar[i] = Ar; ag[i] = Ag; ab[i] = Ab;
+                            b0[i] = mp[i] - Ar * S.mr[i] - Ag * S.mg[i] - Ab * S.mb[i];
+                        }
+                        ar = boxMean(ar, sw, sh, rSub); ag = boxMean(ag, sw, sh, rSub);
+                        ab = boxMean(ab, sw, sh, rSub); b0 = boxMean(b0, sw, sh, rSub);
+                        const out = new Float32Array(N);
+                        for (let y = 0; y < h; y++) {
+                            const gy = cl((y + 0.5) * sh / h - 0.5, 0, sh - 1);
+                            const y0 = gy | 0, y1 = Math.min(sh - 1, y0 + 1), fy = gy - y0, ify = 1 - fy;
+                            const r0 = y0 * sw, r1 = y1 * sw, ro = y * w;
+                            for (let x = 0; x < w; x++) {
+                                const gx = cl((x + 0.5) * sw / w - 0.5, 0, sw - 1);
+                                const x0 = gx | 0, x1 = Math.min(sw - 1, x0 + 1), fx = gx - x0, ifx = 1 - fx;
+                                const w00 = ifx * ify, w10 = fx * ify, w01 = ifx * fy, w11 = fx * fy;
+                                const i00 = r0 + x0, i10 = r0 + x1, i01 = r1 + x0, i11 = r1 + x1;
+                                const k = ro + x;
+                                const Ar = ar[i00] * w00 + ar[i10] * w10 + ar[i01] * w01 + ar[i11] * w11;
+                                const Ag = ag[i00] * w00 + ag[i10] * w10 + ag[i01] * w01 + ag[i11] * w11;
+                                const Ab = ab[i00] * w00 + ab[i10] * w10 + ab[i01] * w01 + ab[i11] * w11;
+                                const B0 = b0[i00] * w00 + b0[i10] * w10 + b0[i01] * w01 + b0[i11] * w11;
+                                out[k] = cl(Ar * Ir[k] + Ag * Ig[k] + Ab * Ib[k] + B0, 0, 1);
+                            }
+                        }
+                        return out;
+                    }
+                };
+            }
+
+            // Резервная оценка кожи и волос по цвету, если сработала облегчённая модель selfie_segmenter
+            function fallbackSkinHair(rgba, pm, w, h) {
+                const N = w * h, skin = new Float32Array(N), hair = new Float32Array(N);
+                for (let k = 0; k < N; k++) {
+                    const p = pm[k];
+                    if (p < 0.02) continue;
+                    const R = rgba[k * 4], G = rgba[k * 4 + 1], B = rgba[k * 4 + 2];
+                    const Y = 0.299 * R + 0.587 * G + 0.114 * B;
+                    const Cb = 128 - 0.168736 * R - 0.331264 * G + 0.5 * B;
+                    const Cr = 128 + 0.5 * R - 0.418688 * G - 0.081312 * B;
+                    const dCb = (Cb - 102) / 24, dCr = (Cr - 152) / 22;
+                    const sk = Math.exp(-0.5 * (dCb * dCb + dCr * dCr)) * sstep(35, 75, Y) * (R > G * 0.95 ? 1 : 0.3);
+                    skin[k] = cl(sk * p, 0, 1);
+                    const mx = Math.max(R, G, B), sat = mx > 0 ? (mx - Math.min(R, G, B)) / mx : 0;
+                    hair[k] = cl((1 - sstep(25, 75, Y)) * (1 - sstep(0.25, 0.55, sat)) * p * (1 - skin[k]), 0, 1);
+                }
+                return { skin, hair };
+            }
+
+            function make2DCanvas(w, h) {
+                if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+                if (typeof document !== 'undefined') { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+                return null;
+            }
+
+            let segmenter = null, segLoad = null, depthPipe = null, depthLoad = null, depthMod = null;
+            let cached = null; // кэш текущего фото { key, w, h, aspect, rgba, guide, pm, skin, hair, subj }
+
+            async function createMpInstance(mod, fileset, modelPath, delegate) {
+                const isWorker = typeof document === 'undefined';
+                let mpCanvas = undefined;
+                if (isWorker) {
+                    if (typeof OffscreenCanvas === 'undefined') throw new Error('no OffscreenCanvas');
+                    mpCanvas = new OffscreenCanvas(1, 1);
+                    if (!mpCanvas.getContext('webgl2') && !mpCanvas.getContext('webgl')) throw new Error('no worker WebGL');
+                }
+                const opts = {
+                    baseOptions: { modelAssetPath: modelPath, delegate },
+                    runningMode: 'IMAGE', outputCategoryMask: false, outputConfidenceMasks: true
+                };
+                if (mpCanvas) opts.canvas = mpCanvas;
+                const inst = await mod.ImageSegmenter.createFromOptions(fileset, opts);
+                // Короткий прогревочный тест 32x32 проверяет работоспособность GPU-шейдеров и компилирует их заранее
+                const warm = make2DCanvas(32, 32);
+                if (warm) {
+                    try {
+                        const r = inst.segment(warm);
+                        (r.confidenceMasks || []).forEach(m => m.close && m.close());
+                        if (r.close) r.close();
+                    } catch (e) {
+                        try { inst.close && inst.close(); } catch (_) {}
+                        throw e;
+                    }
+                }
+                return inst;
+            }
+
+            function loadSegmenter() {
+                if (segmenter) return Promise.resolve(segmenter);
+                if (segLoad) return segLoad;
+                segLoad = (async () => {
+                    const mod = await importMod(CFG.seg.bundle);
+                    const fileset = await mod.FilesetResolver.forVisionTasks(CFG.seg.wasm);
+                    const tryLoad = async (url, ms) => {
+                        const job = (async () => {
+                            try { return await createMpInstance(mod, fileset, url, 'GPU'); }
+                            catch (_) { return await createMpInstance(mod, fileset, url, 'CPU'); }
+                        })();
+                        return ms ? await Promise.race([job, new Promise((_, rej) => setTimeout(() => rej(new Error('mp-timeout')), ms))]) : await job;
+                    };
+                    try {
+                        segmenter = await tryLoad(CFG.seg.modelMulti, 12000);
+                    } catch (_) {
+                        segmenter = await tryLoad(CFG.seg.model, 0);
+                    }
+                    return segmenter;
+                })().catch(err => { segLoad = null; throw err; });
+                return segLoad;
+            }
+
+            function loadDepth() {
+                if (depthPipe) return Promise.resolve(depthPipe);
+                if (depthLoad) return depthLoad;
+                depthLoad = (async () => {
+                    try {
+                        const tf3 = await importMod(CFG.depth.libV3);
+                        tf3.env.allowLocalModels = false;
+                        if (tf3.env.backends && tf3.env.backends.onnx && tf3.env.backends.onnx.wasm) {
+                            tf3.env.backends.onnx.wasm.numThreads = 1;
+                            tf3.env.backends.onnx.wasm.proxy = false;
+                        }
+                        depthPipe = await tf3.pipeline('depth-estimation', CFG.depth.modelV2, { dtype: 'q8' });
+                        depthMod = tf3;
+                        return depthPipe;
+                    } catch (_) {
+                        const tf2 = await importMod(CFG.depth.lib);
+                        tf2.env.allowLocalModels = false;
+                        if (tf2.env.backends && tf2.env.backends.onnx && tf2.env.backends.onnx.wasm) {
+                            tf2.env.backends.onnx.wasm.numThreads = 1;
+                            tf2.env.backends.onnx.wasm.proxy = false;
+                        }
+                        depthPipe = await tf2.pipeline('depth-estimation', CFG.depth.model);
+                        depthMod = tf2;
+                        return depthPipe;
+                    }
+                })().catch(err => { depthLoad = null; throw err; });
+                return depthLoad;
+            }
+
+            function extractRawMasks(seg, c) {
+                const res = seg.segment(c);
+                try {
+                    const ms = res.confidenceMasks || [];
+                    if (!ms.length) return null;
+                    const mw = ms[0].width, mh = ms[0].height, len = mw * mh;
+                    if (ms.length >= 6) {
+                        // selfie_multiclass_256x256: 0 bg, 1 hair, 2 body-skin, 3 face-skin, 4 clothes, 5 others
+                        const m0 = ms[0].getAsFloat32Array(), m1 = ms[1].getAsFloat32Array();
+                        const m2 = ms[2].getAsFloat32Array(), m3 = ms[3].getAsFloat32Array();
+                        const person = new Float32Array(len), skin = new Float32Array(len), hair = new Float32Array(len);
+                        for (let i = 0; i < len; i++) {
+                            person[i] = cl(1 - m0[i], 0, 1);
+                            skin[i] = cl(m2[i] + m3[i], 0, 1);
+                            hair[i] = cl(m1[i], 0, 1);
+                        }
+                        return { mw, mh, person, skin, hair, multi: true };
+                    }
+                    let labels = []; try { labels = seg.getLabels() || []; } catch (_) {}
+                    const idx = labels.findIndex(l => /person|foreground/i.test(l));
+                    const person = new Float32Array(len);
+                    if (idx >= 0 && ms[idx]) person.set(ms[idx].getAsFloat32Array());
+                    else if (ms.length >= 2) { const bg = ms[0].getAsFloat32Array(); for (let i = 0; i < len; i++) person[i] = 1 - bg[i]; }
+                    else { const m = ms[0].getAsFloat32Array(), isBg = labels.length && /background/i.test(labels[0]); for (let i = 0; i < len; i++) person[i] = isBg ? 1 - m[i] : m[i]; }
+                    if (CFG.seg.invert) for (let i = 0; i < len; i++) person[i] = 1 - person[i];
+                    return { mw, mh, person, skin: null, hair: null, multi: false };
+                } finally {
+                    try { (res.confidenceMasks || []).forEach(m => m.close && m.close()); if (res.close) res.close(); } catch (_) {}
+                }
+            }
+
+            function buildMatte16(pm, skin, hair, fp, w, h, rel) {
+                const data = new Uint8Array(w * h * 4);
+                const depth16 = new Uint8Array(w * h * 2);
+                for (let j = 0; j < h; j++) {
+                    const dstRow = (h - 1 - j) * w, srcRow = j * w;
+                    for (let i = 0; i < w; i++) {
+                        const k = srcRow + i, di = dstRow + i, o = di * 4, o2 = di * 2;
+                        data[o]     = Math.round(255 * pm[k]);
+                        data[o + 1] = Math.round(255 * skin[k]);
+                        data[o + 2] = Math.round(255 * hair[k]);
+                        data[o + 3] = fp ? Math.round(255 * fp[k]) : 0;
+                        const rv = rel ? rel[k] : pm[k] * (1 / 1.5);
+                        const v16 = Math.max(0, Math.min(65535, Math.round(rv * 65535)));
+                        depth16[o2]     = (v16 >> 8) & 255;
+                        depth16[o2 + 1] = v16 & 255;
+                    }
+                }
+                return { w, h, data, depth16, hasDepth: !!rel };
+            }
+
+            function refineMasksAndPack(key, rgba, w, h, aspect, raw) {
+                if (!raw) { cached = null; return { found: false }; }
+                const N = w * h;
+                const pIn = (raw.mw === w && raw.mh === h) ? raw.person : resample2D(raw.person, raw.mw, raw.mh, w, h);
+                const pClean = new Float32Array(N);
+                let cnt = 0, su = 0, sv = 0;
+                for (let j = 0; j < h; j++) {
+                    for (let i = 0; i < w; i++) {
+                        const k = j * w + i, t = sstep(0.28, 0.74, pIn[k]);
+                        pClean[k] = t;
+                        if (t > 0.5) { cnt++; su += (i + 0.5) / w; sv += (j + 0.5) / h; }
+                    }
+                }
+                if (cnt / N < 0.004) { cached = null; return { found: false }; }
+
+                const mu = su / cnt, mv = sv / cnt;
+                let vu = 0, vv = 0;
+                for (let j = 0; j < h; j++) {
+                    for (let i = 0; i < w; i++) {
+                        if (pClean[j * w + i] > 0.5) {
+                            vu += Math.pow((i + 0.5) / w - mu, 2);
+                            vv += Math.pow((j + 0.5) / h - mv, 2);
+                        }
+                    }
+                }
+                const sx = Math.sqrt(vu / cnt) * aspect, sy = Math.sqrt(vv / cnt), frac = cnt / N;
+
+                // Выравнивание силуэта, кожи и волос по реальным RGB-границам кадра
+                const guide = createGuidedFilter(rgba, w, h);
+                const pm = guide.filter(pClean, w, h, 4, 1.2e-3);
+                for (let k = 0; k < N; k++) pm[k] = sstep(0.06, 0.94, pm[k]);
+
+                let skin, hair;
+                if (raw.multi && raw.skin && raw.hair) {
+                    const skIn = (raw.mw === w && raw.mh === h) ? raw.skin : resample2D(raw.skin, raw.mw, raw.mh, w, h);
+                    const hrIn = (raw.mw === w && raw.mh === h) ? raw.hair : resample2D(raw.hair, raw.mw, raw.mh, w, h);
+                    skin = guide.filter(skIn, w, h, 3, 2e-3);
+                    hair = guide.filter(hrIn, w, h, 3, 2e-3);
+                    for (let k = 0; k < N; k++) { skin[k] = cl(skin[k] * pm[k], 0, 1); hair[k] = cl(hair[k] * pm[k], 0, 1); }
+                } else {
+                    const fb = fallbackSkinHair(rgba, pm, w, h);
+                    skin = guide.filter(fb.skin, w, h, 3, 3e-3);
+                    hair = guide.filter(fb.hair, w, h, 3, 3e-3);
+                    for (let k = 0; k < N; k++) { skin[k] = cl(skin[k] * pm[k], 0, 1); hair[k] = cl(hair[k] * pm[k], 0, 1); }
+                }
+
+                const subj = {
+                    cx: cl(mu, 0.1, 0.9), cy: cl(1 - mv + 0.05, 0.1, 0.9),
+                    rx: cl(sx * 2.2 + 0.1, 0.2, 0.6), ry: cl(sy * 2.2 + 0.1, 0.3, 0.7),
+                    conf: cl((frac - 0.003) / 0.012, 0, 1), seg: true
+                };
+                cached = { key, w, h, aspect, rgba, guide, pm, skin, hair, subj };
+                const matte = buildMatte16(pm, skin, hair, null, w, h, null);
+                return { found: true, subj, ...matte };
+            }
+
+            async function runSegment(key, rgba, w, h, aspect, preRaw) {
+                let raw = preRaw || null;
+                if (!raw) {
+                    const seg = await loadSegmenter();
+                    const c = make2DCanvas(w, h);
+                    if (!c) throw new Error('no 2d canvas');
+                    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), w, h), 0, 0);
+                    raw = extractRawMasks(seg, c);
+                }
+                return refineMasksAndPack(key, rgba, w, h, aspect, raw);
+            }
+
+            async function runDepth(key) {
+                if (!cached || cached.key !== key) return { ok: false };
+                const { w, h, rgba, guide, pm, skin, hair, subj } = cached;
+                const pipe = await loadDepth();
+                let input;
+                if (depthMod && depthMod.RawImage) {
+                    input = new depthMod.RawImage(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), w, h, 4);
+                } else {
+                    const c = make2DCanvas(w, h);
+                    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), w, h), 0, 0);
+                    input = c.toDataURL ? c.toDataURL('image/jpeg', 0.92) : c;
+                }
+                const res = await pipe(input);
+                if (!cached || cached.key !== key) return { ok: false };
+
+                const pt = res.predicted_depth, useF = !!(pt && pt.data && pt.dims && pt.dims.length >= 2), dm = res.depth;
+                const srcData = useF ? pt.data : dm.data;
+                const dw = useF ? pt.dims[pt.dims.length - 1] : dm.width;
+                const dh = useF ? pt.dims[pt.dims.length - 2] : dm.height;
+                const ch = useF ? 1 : (dm.channels || 1);
+
+                let mono = srcData;
+                if (ch > 1) {
+                    mono = new Float32Array(dw * dh);
+                    for (let i = 0; i < dw * dh; i++) mono[i] = srcData[i * ch];
+                }
+                // Билинейное масштабирование + выравнивание границ глубины по RGB через тот же Guided Filter
+                let d = resample2D(mono, dw, dh, w, h);
+                const N = w * h, smp = [];
+                for (let i = 0; i < N; i += 7) smp.push(d[i]);
+                smp.sort((a, b) => a - b);
+                const lo = smp[Math.floor(smp.length * 0.02)], hi = smp[Math.floor(smp.length * 0.98)];
+                if (!(hi - lo > 1e-6)) return { ok: false };
+                for (let i = 0; i < N; i++) d[i] = cl((d[i] - lo) / (hi - lo), 0, 1);
+                d = guide.filter(d, w, h, 5, 4e-3);
+
+                const inn = [], out = [];
+                for (let i = 0; i < N; i += 3) { if (pm[i] > 0.65) inn.push(d[i]); else if (pm[i] < 0.05) out.push(d[i]); }
+                if (inn.length < 30 || out.length < 30) return { ok: false };
+                inn.sort((a, b) => a - b); out.sort((a, b) => a - b);
+                const mi = inn[inn.length >> 1], mo = out[out.length >> 1], qLo = inn[Math.floor(inn.length * 0.25)];
+                if (mi - mo < 0.06) return { ok: false };
+                const dref = Math.max(0.15, 0.55 * mi + 0.45 * qLo);
+
+                const rel = new Float32Array(N);
+                for (let i = 0; i < N; i++) {
+                    const floorD = pm[i] * pm[i] * 0.88 * dref;
+                    rel[i] = cl(Math.max(d[i], floorD) / dref, 0, 1.5) / 1.5;
+                }
+
+                let F = new Float32Array(N);
+                const cx = subj.cx * w, cy = (1 - subj.cy) * h;
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const i = y * w + x;
+                        let f = sstep(0.52, 0.82, d[i] / dref) * (1 - cl(pm[i] * 1.6, 0, 1));
+                        const dist = sstep(0.6, 1.3, Math.hypot((x - cx) / h, (y - cy) / h));
+                        F[i] = f * (1 - dist);
+                    }
+                }
+                F = guide.filter(F, w, h, 4, 3e-3);
+                for (let i = 0; i < N; i++) F[i] *= (1 - cl(pm[i] * 1.4, 0, 1));
+                let sum = 0; for (let i = 0; i < N; i++) sum += F[i];
+
+                const matte = buildMatte16(pm, skin, hair, sum / N < 0.004 ? null : F, w, h, rel);
+                return { ok: true, ...matte };
+            }
+
+            return { loadSegmenter, extractRawMasks, runSegment, runDepth };
         }
-        function startDepth(key, img) {
-            const S = _seg; S.depth = 'pending';
-            const slow = setTimeout(() => { if (!_depthPipe && typeof toast === 'function') { const m = 'Определяем первый план…'; toast(typeof T === 'function' ? T(m) : m); } }, 2000);
-            const finish = st => { clearTimeout(slow); if (_seg.key === key) { _seg.depth = st; refreshSubjectLook(); } };
+
+        function visionWorkerEntry() {
+            let core = null;
+            self.onmessage = async e => {
+                const m = e.data;
+                if (m.type === 'init') { core = CREATE_CORE(m.cfg); return; }
+                try {
+                    if (!core) throw new Error('not initialized');
+                    if (m.type === 'segment') {
+                        const rgba = new Uint8ClampedArray(m.rgbaBuf);
+                        const r = await core.runSegment(m.key, rgba, m.w, m.h, m.aspect, m.preRaw || null);
+                        if (!r.found) self.postMessage({ id: m.id, ok: true, res: r });
+                        else self.postMessage({ id: m.id, ok: true, res: { found: true, subj: r.subj, w: r.w, h: r.h, hasDepth: false, dataBuf: r.data.buffer, depth16Buf: r.depth16.buffer } }, [r.data.buffer, r.depth16.buffer]);
+                    } else if (m.type === 'depth') {
+                        const r = await core.runDepth(m.key);
+                        if (!r.ok) self.postMessage({ id: m.id, ok: true, res: { ok: false } });
+                        else self.postMessage({ id: m.id, ok: true, res: { ok: true, w: r.w, h: r.h, hasDepth: true, dataBuf: r.data.buffer, depth16Buf: r.depth16.buffer } }, [r.data.buffer, r.depth16.buffer]);
+                    }
+                } catch (err) {
+                    self.postMessage({ id: m.id, ok: false, err: String((err && err.message) || err) });
+                }
+            };
+        }
+
+        let _seg = { key: '', status: 'idle', subj: null, depth: 'idle', pm: null }, _maskId = 0;
+        let _vWorker = undefined, _vCallbacks = new Map(), _vMsgId = 0, _localCore = null;
+        let _segLoadedOnce = false, _depthLoadedOnce = false;
+
+        function getLocalCore() { return _localCore || (_localCore = createVisionCore({ seg: SEG, depth: DEPTH })); }
+        function getVisionWorker() {
+            if (_vWorker !== undefined) return _vWorker;
+            try {
+                const src = 'const CREATE_CORE = ' + createVisionCore.toString() + ';\n(' + visionWorkerEntry.toString() + ')();';
+                const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+                const w = new Worker(url);
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+                w.onmessage = e => {
+                    const { id, ok, res, err } = e.data || {};
+                    const cb = _vCallbacks.get(id);
+                    if (!cb) return;
+                    _vCallbacks.delete(id);
+                    clearTimeout(cb.tm);
+                    if (ok) cb.resolve(res); else cb.reject(new Error(err || 'worker error'));
+                };
+                w.onerror = () => {
+                    _vCallbacks.forEach(cb => { clearTimeout(cb.tm); cb.reject(new Error('worker crash')); });
+                    _vCallbacks.clear();
+                    try { w.terminate(); } catch (_) {}
+                    _vWorker = null;
+                };
+                w.postMessage({ type: 'init', cfg: { seg: SEG, depth: DEPTH } });
+                _vWorker = w;
+            } catch (_) { _vWorker = null; }
+            return _vWorker;
+        }
+
+        function callVisionWorker(payload, transfers, timeoutMs) {
+            const w = getVisionWorker();
+            if (!w) return Promise.reject(new Error('no worker'));
+            return new Promise((resolve, reject) => {
+                const id = ++_vMsgId;
+                const tm = setTimeout(() => { _vCallbacks.delete(id); reject(new Error('timeout')); }, timeoutMs);
+                _vCallbacks.set(id, { resolve, reject, tm });
+                w.postMessage({ ...payload, id }, transfers || []);
+            });
+        }
+
+        function extractImagePixels(img) {
+            const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+            const sc = Math.min(1, SEG.maxSide / Math.max(W, H));
+            const w = Math.max(16, Math.round(W * sc)), h = Math.max(16, Math.round(H * sc));
+            const c = document.createElement('canvas'); c.width = w; c.height = h;
+            const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, w, h);
+            const rgba = ctx.getImageData(0, 0, w, h).data;
+            c.width = c.height = 1;
+            return { rgba, w, h, aspect: W / H };
+        }
+
+        function startSegmentation(key, img) {
+            _seg = { key, status: 'pending', subj: null, depth: 'idle', pm: null };
+            const slow = setTimeout(() => {
+                if (!_segLoadedOnce && typeof toast === 'function') { const m = 'Загружаем распознавание людей…'; toast(typeof T === 'function' ? T(m) : m); }
+            }, 1500);
+            const finish = status => { clearTimeout(slow); if (_seg.key === key) { _seg.status = status; refreshSubjectLook(); } };
+
             (async () => {
-                const w = S.w, h = S.h, c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(img, 0, 0, w, h);
-                const pipe = await Promise.race([loadDepth(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), DEPTH.timeoutMs))]);
+                const { rgba, w, h, aspect } = extractImagePixels(img);
+                let out = null;
+                try {
+                    const copyBuf = rgba.slice().buffer;
+                    const r = await callVisionWorker({ type: 'segment', key, w, h, aspect, rgbaBuf: copyBuf }, [copyBuf], SEG.timeoutMs);
+                    if (r.found) out = { subj: r.subj, w: r.w, h: r.h, data: new Uint8Array(r.dataBuf), depth16: new Uint8Array(r.depth16Buf), hasDepth: false };
+                } catch (_) {
+                    // Fallback для старых WebView без OffscreenCanvas WebGL: сегментация в главном потоке, Guided Filter + Depth — в воркере
+                    const lc = getLocalCore();
+                    const seg = await Promise.race([lc.loadSegmenter(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), SEG.timeoutMs))]);
+                    if (_seg.key !== key) return;
+                    const c = document.createElement('canvas'); c.width = w; c.height = h;
+                    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
+                    const raw = lc.extractRawMasks(seg, c);
+                    c.width = c.height = 1;
+                    try {
+                        const copyBuf = rgba.slice().buffer;
+                        const xfers = [copyBuf];
+                        if (raw) { xfers.push(raw.person.buffer); if (raw.skin) xfers.push(raw.skin.buffer, raw.hair.buffer); }
+                        const r = await callVisionWorker({ type: 'segment', key, w, h, aspect, rgbaBuf: copyBuf, preRaw: raw }, xfers, SEG.timeoutMs);
+                        if (r.found) out = { subj: r.subj, w: r.w, h: r.h, data: new Uint8Array(r.dataBuf), depth16: new Uint8Array(r.depth16Buf), hasDepth: false };
+                    } catch (_2) {
+                        const r = await lc.runSegment(key, rgba, w, h, aspect, raw);
+                        if (r.found) out = r;
+                    }
+                }
+                _segLoadedOnce = true;
                 if (_seg.key !== key) return;
-                const res = await pipe(c.toDataURL('image/jpeg', 0.92));
+                if (out) {
+                    _seg.subj = out.subj; _seg.pm = true; _seg.w = out.w; _seg.h = out.h;
+                    window.subjMask = { id: ++_maskId, w: out.w, h: out.h, data: out.data, depth16: out.depth16, hasDepth: false };
+                } else {
+                    _seg.subj = SUBJ_DEFAULT; _seg.pm = null; window.subjMask = null;
+                }
+                finish('ready');
+            })().catch(err => { console.warn('person segmentation unavailable, using the skin detector:', err); finish('failed'); });
+        }
+
+        function startDepth(key, img) {
+            _seg.depth = 'pending';
+            const slow = setTimeout(() => {
+                if (!_depthLoadedOnce && typeof toast === 'function') { const m = 'Определяем первый план…'; toast(typeof T === 'function' ? T(m) : m); }
+            }, 2000);
+            const finish = st => { clearTimeout(slow); if (_seg.key === key) { _seg.depth = st; refreshSubjectLook(); } };
+
+            (async () => {
+                let out = null;
+                try {
+                    const r = await callVisionWorker({ type: 'depth', key }, [], DEPTH.timeoutMs);
+                    if (r && r.ok) out = { w: r.w, h: r.h, data: new Uint8Array(r.dataBuf), depth16: new Uint8Array(r.depth16Buf), hasDepth: true };
+                } catch (_) {
+                    if (_localCore) {
+                        const r = await Promise.race([_localCore.runDepth(key), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), DEPTH.timeoutMs))]);
+                        if (r && r.ok) out = r;
+                    }
+                }
+                _depthLoadedOnce = true;
                 if (_seg.key !== key) return;
-                const pt = res.predicted_depth, useF = !!(pt && pt.data && pt.dims && pt.dims.length >= 2), dm = res.depth;      // raw float depth when available (no 8-bit banding)
-                const r = useF ? firstPlanFromDepth(pt.data, pt.dims[pt.dims.length - 1], pt.dims[pt.dims.length - 2], 1, S.pm, w, h, S.subj)
-                               : firstPlanFromDepth(dm.data, dm.width, dm.height, dm.channels || 1, S.pm, w, h, S.subj);
-                if (r) window.subjMask = { id: ++_maskId, ...buildMatte(S.pm, r.F, w, h, r.rel) };
+                if (out) window.subjMask = { id: ++_maskId, w: out.w, h: out.h, data: out.data, depth16: out.depth16, hasDepth: true };
                 finish('ready');
             })().catch(err => {
                 console.warn('first-plan depth unavailable (person-only flash):', err);
@@ -1566,38 +2014,18 @@
             });
         }
 
-        function startSegmentation(key, img) {
-            _seg = { key, status: 'pending', subj: null, depth: 'idle', pm: null };
-            const slow = setTimeout(() => { if (!_segmenter && typeof toast === 'function') { const m = 'Загружаем распознавание людей…'; toast(typeof T === 'function' ? T(m) : m); } }, 1500);
-            const finish = status => { clearTimeout(slow); if (_seg.key === key) { _seg.status = status; refreshSubjectLook(); } };
-            (async () => {
-                const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height, sc = Math.min(1, SEG.maxSide / Math.max(W, H));
-                const w = Math.max(16, Math.round(W * sc)), h = Math.max(16, Math.round(H * sc));
-                const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(img, 0, 0, w, h);
-                const seg = await Promise.race([loadSegmenter(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), SEG.timeoutMs))]);
-                if (_seg.key !== key) return;
-                const res = seg.segment(c); let out = null;
-                try {
-                    let labels = []; try { labels = seg.getLabels() || []; } catch (e) {}
-                    const pm = personProb(res, labels, SEG.invert); if (pm) out = subjectFromMask(pm.prob, pm.w, pm.h, W / H);
-                } finally { try { (res.confidenceMasks || []).forEach(m => m.close && m.close()); res.close && res.close(); } catch (e) {} }
-                if (_seg.key !== key) return;
-                if (out) { _seg.subj = out.subj; _seg.pm = out.pm; _seg.w = out.w; _seg.h = out.h; window.subjMask = { id: ++_maskId, ...buildMatte(out.pm, null, out.w, out.h) }; }
-                else { _seg.subj = SUBJ_DEFAULT; window.subjMask = null; }               // the model says nobody → no flash oval at all
-                finish('ready');
-            })().catch(err => { console.warn('person segmentation unavailable, using the skin detector:', err); finish('failed'); });
-        }
         function detectSubject(needDepth) {
             const img = document.getElementById('photo-preview');
             if (!img || !(img.naturalWidth || img.width)) return SUBJ_DEFAULT;
             const key = (img.src || '').length + ':' + (img.src || '').slice(-48) + ':' + (img.naturalWidth || img.width);
             if (key !== _subjKey) {
                 _subjKey = key; _subj = SUBJ_DEFAULT; _seg = { key, status: 'idle', subj: null, depth: 'idle', pm: null }; window.subjMask = null;
-                try {                                                                      // 1) instant skin-tone estimate (fallback)
+                try {
                     const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height, gw = 64, gh = Math.max(16, Math.round(64 * H / W));
                     const c = document.createElement('canvas'); c.width = gw; c.height = gh;
                     const x = c.getContext('2d'); x.drawImage(img, 0, 0, gw, gh);
                     _subj = subjectFromPixels(x.getImageData(0, 0, gw, gh).data, gw, gh, W / H);
+                    c.width = c.height = 1;
                     if (typeof window.FaceDetector === 'function') {
                         const myKey = key;
                         new window.FaceDetector({ fastMode: true, maxDetectedFaces: 5 }).detect(img).then(faces => {
@@ -1610,24 +2038,34 @@
                     }
                 } catch (e) {}
             }
-            if (SEG.enabled) {                                                             // 2) real segmentation takes over when ready
+            if (SEG.enabled) {
                 if (_seg.status === 'idle') startSegmentation(key, img);
-                if (_seg.status === 'pending') return { ..._subj, conf: 0 };               // wait for the mask instead of flashing a wrong oval
+                if (_seg.status === 'pending') return { ..._subj, conf: 0 };
                 if (_seg.status === 'ready') {
-                    if (needDepth && DEPTH.enabled && _seg.pm && _seg.depth === 'idle' && _seg.subj.conf >= 0.15) startDepth(key, img);   // 3rd mask, only when a flash look is in use
+                    if (needDepth && DEPTH.enabled && _seg.pm && _seg.depth === 'idle' && _seg.subj.conf >= 0.15) startDepth(key, img);
                     return _seg.subj;
                 }
             }
-            return _subj;                                                                  // segmentation failed / disabled → skin detector
+            return _subj;
         }
-        // GL helper shared by the flash and effects renderers: uploads the matte (stored bottom-up) as a single-channel texture
+
+        // RGBA8 текстура масок (R = человек, G = кожа, B = волосы, A = первый план) + 16-битная текстура глубины (LUMINANCE_ALPHA)
         window.uploadSubjMask = function (gl, tex, M) {
             gl.bindTexture(gl.TEXTURE_2D, tex);
             const pf = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), pa = gl.getParameter(gl.UNPACK_ALIGNMENT);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, M.w, M.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, M.data);      // R = person, G = depth rel. to the person, A = first plan
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, M.w, M.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, M.data);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, pf); gl.pixelStorei(gl.UNPACK_ALIGNMENT, pa);
+        };
+        window.uploadSubjDepth = function (gl, tex, M) {
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            const pf = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), pa = gl.getParameter(gl.UNPACK_ALIGNMENT);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE_ALPHA, M.w, M.h, 0, gl.LUMINANCE_ALPHA, gl.UNSIGNED_BYTE, M.depth16);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, pf); gl.pixelStorei(gl.UNPACK_ALIGNMENT, pa);
         };
 
@@ -2743,7 +3181,24 @@
         uniform float uContrast;
         uniform vec4 uTune3;
         uniform vec4 uDepth;
-        uniform sampler2D uSeg; uniform float uSegOn;
+        uniform sampler2D uSeg; uniform sampler2D uDepth16; uniform vec2 uSegRes; uniform float uSegOn;
+
+        // Распаковка 16-битной глубины без переполнения даже в mediump (255 / 65535 == 1 / 257) и точная билинейная интерполяция
+        float unpackD16(vec2 p){
+            vec4 t = texture2D(uDepth16, p);
+            return (t.r * 256.0 + t.a) * 0.0038910506;
+        }
+        float sampleDepth16(vec2 p, vec2 sz){
+            vec2 x = p * sz - 0.5;
+            vec2 i = floor(x), f = x - i;
+            vec2 p00 = (i + 0.5) / sz, px = 1.0 / sz;
+            float d00 = unpackD16(p00);
+            float d10 = unpackD16(p00 + vec2(px.x, 0.0));
+            float d01 = unpackD16(p00 + vec2(0.0, px.y));
+            float d11 = unpackD16(p00 + px);
+            return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+        }
+
         void main(){
             vec3 c = texture2D(tex, uv).rgb;
             vec3 m = max(texture2D(mean, vec2(0.5)).rgb, vec3(0.02));
@@ -2754,16 +3209,36 @@
             vec2 axisC = mix(uTune2.xy, vec2(0.5), uDepth.z * segF);
             vec2 d2 = (uv - axisC) * vec2(aspect, 1.0);
             float hot = 1.0 / (1.0 + dot(d2, d2) * uTune1.w);
-            vec4 sg = segF > 0.5 ? texture2D(uSeg, uv) : vec4(vec3(1.0 - smoothstep(0.35, 1.05, length(d2 / uTune3.zw))), 0.0);
+
+            float ell = 1.0 - smoothstep(0.35, 1.05, length(d2 / uTune3.zw));
+            vec4 sg = segF > 0.5 ? texture2D(uSeg, uv) : vec4(ell, ell * 0.65, 0.0, 0.0);
             float subj = sg.r;
-            float s = clamp(sg.g * 1.5, 0.0, 1.5);
+            float skin = sg.g;
+            float hair = sg.b;
+
+            float s = segF > 0.5 ? clamp(sampleDepth16(uv, uSegRes) * 1.5, 0.0, 1.5) : ell;
             float zr = (1.0 + uDepth.x) / (s + uDepth.x);
             float lightD = clamp(1.0 / (zr * zr), 0.0, 1.3);
             float cover = mix(0.4, 1.0, hot);
+
+            // Мягкая полутень от вспышки (6 выборок): радиус растёт с расстоянием до стены и гаснет на открытом небе
             float gap = clamp(1.0 - s, 0.0, 1.0);
-            vec2 sOff = vec2(0.02 / aspect, -0.045) * gap;
-            float shd = texture2D(uSeg, uv - sOff).r * (1.0 - subj) * segF;
-            float light = segF > 0.5 ? lightD * mix(0.7, 1.0, subj) * cover * (1.0 - uDepth.y * shd) : hot;
+            vec2 sOff = vec2(0.018 / aspect, -0.042) * gap;
+            vec2 pen = vec2(1.0 / aspect, 1.0) * (0.003 + 0.022 * gap) * gap;
+            float shd = 0.0;
+            if (segF > 0.5 && gap > 0.01) {
+                vec2 sc0 = uv - sOff;
+                shd = texture2D(uSeg, sc0).r * 0.25
+                    + texture2D(uSeg, sc0 + pen * vec2( 0.866,  0.500)).r * 0.15
+                    + texture2D(uSeg, sc0 + pen * vec2(-0.866,  0.500)).r * 0.15
+                    + texture2D(uSeg, sc0 + pen * vec2( 0.000, -1.000)).r * 0.15
+                    + texture2D(uSeg, sc0 + pen * vec2( 0.500, -0.866)).r * 0.15
+                    + texture2D(uSeg, sc0 + pen * vec2(-0.500,  0.866)).r * 0.15;
+                shd *= (1.0 - subj) * smoothstep(0.04, 0.26, s);
+            }
+
+            float hairKeep = 1.0 - hair * 0.25;
+            float light = segF > 0.5 ? lightD * mix(0.7, 1.0, subj) * hairKeep * cover * (1.0 - uDepth.y * shd) : hot;
             float fpOnly = segF > 0.5 ? min(lightD, 1.0) * (1.0 - subj) : 0.0;
             float fpv = segF > 0.5 ? smoothstep(0.0, 0.6, lightD) : 0.0;
 
@@ -2777,10 +3252,15 @@
             c *= (1.0 - amb * (1.0 - fpOnly * 0.7)) + uTune1.z * k * light;
             c *= 1.0 - uTune3.x * kk * (1.0 - max(subj, fpv * 0.85));
             c *= 1.0 + 0.15 * fpOnly * min(k, 1.0);
-            c *= 1.0 + uTune3.y * kk * subj * 0.6;
+
+            // Защита светлой одежды от пересвета и прицельный тёплый блик вспышки по коже без высветления волос
+            float lm0 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float clothGuard = 1.0 - smoothstep(0.55, 0.92, lm0) * clamp(subj - skin, 0.0, 1.0) * 0.65;
+            c *= 1.0 + uTune3.y * kk * subj * 0.55 * hairKeep * clothGuard;
             float lm = dot(c, vec3(0.2126, 0.7152, 0.0722));
             vec3 cc = clamp(c, 0.0, 1.0);
-            c += uTune3.y * kk * subj * (cc * (1.0 - cc) * 0.9 + vec3(0.06, 0.035, 0.02) * lm);
+            float skinW = segF > 0.5 ? mix(subj * 0.35 * clothGuard, skin, 0.80) * (1.0 - hair * 0.8) : subj;
+            c += uTune3.y * kk * skinW * (cc * (1.0 - cc) * 1.05 + vec3(0.065, 0.036, 0.020) * lm);
 
             vec3 shd2 = c * (1.0 + c / uTune2.w) / (1.0 + c) * 1.08;
             c = mix(c, shd2, min(uTune2.z * k, 0.75));
@@ -2813,7 +3293,7 @@
             return { p, u };
         }
         const progMean = makeProgram(FLASH_FS_MEAN, ['tex']);
-        const progMain = makeProgram(FLASH_FS_MAIN, ['tex', 'mean', 'k', 'aspect', 'uTune1', 'uTune2', 'uTune3', 'uDepth', 'uContrast', 'uSeg', 'uSegOn']);
+        const progMain = makeProgram(FLASH_FS_MAIN, ['tex', 'mean', 'k', 'aspect', 'uTune1', 'uTune2', 'uTune3', 'uDepth', 'uContrast', 'uSeg', 'uDepth16', 'uSegRes', 'uSegOn']);
 
         const quad = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
@@ -2831,8 +3311,13 @@
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, meanTex, 0);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-        const R = {};
+        const R = { segTex: null, depthTex: null, segId: 0, depthId: 0 };
         function bindTex(unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
+
+        R.release = function () {
+            if (R.segTex) { gl.deleteTexture(R.segTex); R.segTex = null; R.segId = 0; }
+            if (R.depthTex) { gl.deleteTexture(R.depthTex); R.depthTex = null; R.depthId = 0; }
+        };
 
         R.render = function (strength, customTuning, srcTex, dstFbo) {
             const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
@@ -2866,11 +3351,26 @@
             gl.uniform4f(progMain.u.uTune3, (T.bgDark || 0) * cf, (T.glow || 0) * cf, Math.max(T.subjRX || 0.3, 0.05), Math.max(T.subjRY || 0.45, 0.05));
             gl.uniform4f(progMain.u.uDepth, T.depthB, T.shadow, T.axis, 0);
             gl.uniform1f(progMain.u.uContrast, T.contrast);
-            { const M = window.subjMask, on = !!(T.seg && M && !T.noSubj);
-              if (on) { if (!R.segTex) R.segTex = gl.createTexture(); bindTex(2, R.segTex); if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; } gl.uniform1i(progMain.u.uSeg, 2); }
-              gl.uniform1f(progMain.u.uSegOn, on ? 1 : 0); }
+
+            const M = window.subjMask, on = !!(T.seg && M && M.depth16 && !T.noSubj);
+            if (on) {
+                if (!R.segTex) R.segTex = gl.createTexture();
+                bindTex(2, R.segTex);
+                if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; }
+                gl.uniform1i(progMain.u.uSeg, 2);
+
+                if (!R.depthTex) R.depthTex = gl.createTexture();
+                bindTex(3, R.depthTex);
+                if (R.depthId !== M.id) { window.uploadSubjDepth(gl, R.depthTex, M); R.depthId = M.id; }
+                gl.uniform1i(progMain.u.uDepth16, 3);
+                gl.uniform2f(progMain.u.uSegRes, M.w, M.h);
+            } else {
+                gl.uniform2f(progMain.u.uSegRes, 1, 1);
+            }
+            gl.uniform1f(progMain.u.uSegOn, on ? 1 : 0);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
+            bindTex(3, null);
             bindTex(2, null);
             bindTex(1, null);
             bindTex(0, null);
@@ -2878,7 +3378,7 @@
             gl.viewport(0, 0, dw, dh);
         };
         R.dispose = function () {
-            if (R.segTex) gl.deleteTexture(R.segTex);
+            R.release();
             gl.deleteTexture(meanTex); gl.deleteFramebuffer(meanFbo);
             gl.deleteProgram(progMean.p); gl.deleteProgram(progMain.p); gl.deleteBuffer(quad);
         };
