@@ -6,7 +6,7 @@
     <title>Photo Editor WebGL</title>
     <meta name="theme-color" content="#000000">
     <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <meta name="apple-mobile-web-app-title" content="Photo Editor">
     <link rel="manifest" href="./manifest.webmanifest">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -246,6 +246,49 @@
         #wt-b { display: flex; gap: 8px; }
         #wt-b button { flex: 1; border: none; border-radius: 12px; padding: 12px; font-size: 14px; font-weight: 700; cursor: pointer; background: #2a2a2c; color: #ddd; }
         #wt-b #wt-next { background: #fff; color: #000; }
+        /* ===== Выравнивание интерфейса в установленном PWA (iOS / Android) ===== */
+        :root {
+            --sa-top: env(safe-area-inset-top, 0px);
+            --sa-bot: env(safe-area-inset-bottom, 0px);
+            --vp-gap: 0px;
+            --app-h: 100dvh;
+        }
+        html.is-standalone,
+        html.is-standalone body {
+            height: 100vh;
+            height: var(--app-h, 100dvh);
+            min-height: var(--app-h, 100dvh);
+        }
+        html.is-standalone .top-bar {
+            padding-top: max(15px, calc(var(--sa-top) + 10px));
+        }
+        html.is-standalone .editor-panel {
+            padding-bottom: 0;
+        }
+        html.is-standalone .bottom-nav {
+            padding-top: 14px;
+            padding-bottom: max(20px, calc(10px + var(--sa-bot)));
+        }
+        html.is-standalone .close-overlay {
+            top: max(15px, calc(var(--sa-top) + 8px));
+        }
+        html.is-standalone #save-overlay,
+        html.is-standalone #busy,
+        html.is-standalone #wt,
+        html.is-standalone #offline-backdrop {
+            bottom: calc(-1 * var(--vp-gap));
+        }
+        html.is-standalone #help-sheet,
+        html.is-standalone #offline-sheet {
+            bottom: calc(-1 * var(--vp-gap));
+            padding-bottom: max(20px, calc(16px + var(--sa-bot)));
+        }
+        html.is-standalone #offline-sheet {
+            max-height: calc(var(--app-h, 100dvh) * 0.52);
+        }
+        html.is-standalone #offline-sheet.expanded {
+            max-height: calc(var(--app-h, 100dvh) * 0.82);
+        }
     </style>
 </head>
 <body>
@@ -9193,6 +9236,70 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         }
 
         updateNavDot();
+    })();
+    // ===================== ФИКС ГЕОМЕТРИИ ЭКРАНА В УСТАНОВЛЕННОМ ПРИЛОЖЕНИИ (PWA) =====================
+    (function initStandaloneViewportFix() {
+        const root = document.documentElement;
+        const isStandaloneNow = () =>
+            window.navigator.standalone === true ||
+            window.matchMedia('(display-mode: standalone)').matches ||
+            window.matchMedia('(display-mode: fullscreen)').matches;
+
+        const probe = document.createElement('div');
+        probe.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);pointer-events:none;visibility:hidden;z-index:-1';
+        document.body.appendChild(probe);
+
+        function syncStandaloneMetrics() {
+            const standalone = isStandaloneNow();
+            root.classList.toggle('is-standalone', standalone);
+            if (!standalone) {
+                root.style.removeProperty('--vp-gap');
+                root.style.removeProperty('--app-h');
+                return;
+            }
+
+            const ae = document.activeElement;
+            const kbOpen = ae && /^(INPUT|TEXTAREA)$/.test(ae.tagName);
+
+            const cs = window.getComputedStyle(probe);
+            const saTop = parseFloat(cs.paddingTop) || 0;
+            const saBot = parseFloat(cs.paddingBottom) || 0;
+            root.style.setProperty('--sa-top', saTop + 'px');
+            root.style.setProperty('--sa-bot', saBot + 'px');
+            if (typeof clipToast !== 'undefined') clipToast.style.top = (64 + saTop) + 'px';
+
+            if (kbOpen) return;
+
+            const rect = probe.getBoundingClientRect();
+            const isLand = window.matchMedia('(orientation: landscape)').matches;
+            const scrH = isLand
+                ? Math.min(window.screen.width, window.screen.height)
+                : Math.max(window.screen.width, window.screen.height);
+
+            // Если iOS WebClip кэшировал black-translucent, возвращаем недостающие пиксели до физического низа экрана
+            let vpGap = 0;
+            if (window.navigator.standalone === true && saTop > 0 && scrH > rect.bottom) {
+                const diff = scrH - rect.bottom;
+                const isIphone = /iPhone|iPod/i.test(navigator.userAgent);
+                if ((isIphone && diff > 2 && diff <= 120) || (diff >= saTop - 6 && diff <= saTop + 16)) {
+                    vpGap = diff;
+                }
+            }
+
+            root.style.setProperty('--vp-gap', vpGap + 'px');
+            root.style.setProperty('--app-h', vpGap > 0 ? (rect.bottom + vpGap) + 'px' : '100dvh');
+            if (window.scrollY !== 0) window.scrollTo(0, 0);
+        }
+
+        syncStandaloneMetrics();
+        requestAnimationFrame(syncStandaloneMetrics);
+        window.addEventListener('resize', syncStandaloneMetrics);
+        window.addEventListener('orientationchange', () => setTimeout(syncStandaloneMetrics, 120));
+        window.addEventListener('pageshow', syncStandaloneMetrics);
+        document.addEventListener('focusout', () => setTimeout(syncStandaloneMetrics, 100));
+        try {
+            window.matchMedia('(display-mode: standalone)').addEventListener('change', syncStandaloneMetrics);
+        } catch (_) {}
     })();
 </script>
 </body>
