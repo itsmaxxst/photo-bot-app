@@ -491,21 +491,36 @@
     const API = 'https://photo-render-bot.duckdns.org';
     let isPremium = false;
     let offlinePassToken = '';
+    window.__fromInstallLink = false;
 
-    // 1. Подхватываем офлайн-токен из #ot=... (при переходе из Telegram во внешний Safari/Chrome) или из localStorage
     (function restoreOfflinePremium() {
         try {
-            const hash = window.location.hash || '';
-            const m = /(?:#|&)ot=([^&]+)/.exec(hash);
-            if (m) {
-                const raw = decodeURIComponent(m[1]);
+            const sp = new URLSearchParams(window.location.search);
+            const hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+            const isStandaloneMode = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+
+            if (sp.get('install') === '1' || hp.get('install') === '1') {
+                window.__fromInstallLink = true;
+            }
+            const raw = sp.get('ot') || hp.get('ot') || '';
+            if (raw) {
                 const parts = raw.split('.');
                 const expMs = parts.length >= 2 ? parseInt(parts[1], 10) * 1000 : 0;
                 if (expMs > Date.now()) {
                     localStorage.setItem('pe_offline_auth', JSON.stringify({ premium: true, exp: expMs, token: raw }));
                 }
-                history.replaceState(null, '', window.location.pathname + window.location.search);
             }
+
+            // В браузере при установке оставляем параметры в URL, чтобы ярлык «На экран Домой» на iOS унаследовал токен Premium
+            if (isStandaloneMode || !window.__fromInstallLink) {
+                if (raw || sp.has('install') || hp.has('install')) {
+                    sp.delete('ot');
+                    sp.delete('install');
+                    const qs = sp.toString();
+                    history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : ''));
+                }
+            }
+
             const saved = JSON.parse(localStorage.getItem('pe_offline_auth') || 'null');
             if (saved) {
                 offlinePassToken = saved.token || '';
@@ -518,7 +533,6 @@
     (async () => {
         try {
             const saved = JSON.parse(localStorage.getItem('pe_offline_auth') || 'null');
-            // Если запущено как установленное PWA вне Telegram — при наличии интернета перепроверяем токен на сервере
             if (!tg.initData) {
                 if (saved && saved.token && navigator.onLine) {
                     const vr = await fetch(API + '/api/verify_offline_token', {
@@ -555,9 +569,8 @@
             updateLockState();
             const active = document.querySelector('.nav-item.active');
             if (active) active.click();
-        } catch (e) {} // без сети остаётся сохранённый статус из pe_offline_auth
+        } catch (e) {}
     })();
-
     const upload = document.getElementById('upload');
     const previewImg = document.getElementById('photo-preview');
     const placeholder = document.getElementById('placeholder');
@@ -8185,7 +8198,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
 
         syncResetAndDotsUI();
     })();
-    // ===================== ОФЛАЙН-РЕЖИМ (PWA + СКАЧИВАНИЕ AI-МОДЕЛЕЙ + ШАГ В ТУТОРИАЛЕ) =====================
+    // ===================== ОФЛАЙН-РЕЖИМ (УМНЫЕ 2 ШАГА + АВТООТКРЫТИЕ В БРАУЗЕРЕ И PWA) =====================
     (function () {
         const tr = s => (typeof T === 'function' ? T(s) : s);
         const SHELL_CACHE = 'pe-shell-v1';
@@ -8203,7 +8216,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             { url: 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx', mb: 27.5 }
         ];
 
-        // 1. Генерируем PNG-иконку для экрана «Домой» iOS и стили шторки
         try {
             const ic = document.createElement('canvas'); ic.width = ic.height = 180;
             const x = ic.getContext('2d');
@@ -8224,34 +8236,35 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             #nav-offline-dot.busy { display: block; background: #4dd0e1; animation: offPulse 1s ease-in-out infinite; }
             #nav-offline-dot.warn { display: block; background: #ff9f0a; }
             @keyframes offPulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.35); opacity: .55; } }
-            #offline-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 460; background: #1c1c1e; border-radius: 18px 18px 0 0; box-shadow: 0 -8px 30px rgba(0,0,0,.65); padding: 0 20px calc(22px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; max-height: 78vh; overflow-y: auto; transform: translateY(105%); visibility: hidden; transition: transform .25s ease, visibility 0s .25s; }
+            #offline-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 460; background: #1c1c1e; border-radius: 18px 18px 0 0; box-shadow: 0 -8px 30px rgba(0,0,0,.65); padding: 0 20px calc(22px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; max-height: 82vh; overflow-y: auto; transform: translateY(105%); visibility: hidden; transition: transform .25s ease, visibility 0s .25s; }
             #offline-sheet.open { transform: none; visibility: visible; transition: transform .25s ease; }
             .off-head { position: sticky; top: 0; height: 38px; display: flex; justify-content: center; align-items: center; background: #1c1c1e; margin: 0 -20px; z-index: 2; }
             .off-head i { width: 38px; height: 4px; border-radius: 2px; background: #555; }
             .off-close { position: absolute; right: 8px; top: 3px; width: 40px; height: 32px; background: none; border: none; color: #fff; font-size: 18px; cursor: pointer; }
-            .off-card { background: #262629; border: 1px solid #363638; border-radius: 14px; padding: 13px 14px; margin-top: 10px; }
+            #off-cards { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+            .off-card { background: #262629; border: 1px solid #363638; border-radius: 14px; padding: 13px 14px; }
+            .off-card.primary { border-color: #636366; background: #29292d; }
             .off-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; color: #fff; font-weight: 600; }
             .off-sub { font-size: 12px; line-height: 1.45; color: #9a9aa0; margin-top: 5px; }
             .off-pill { font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 10px; background: #333; color: #bbb; white-space: nowrap; }
             .off-pill.ok { background: rgba(48,209,88,.18); color: #30d158; }
+            .off-pill.step { background: rgba(255,255,255,.14); color: #fff; }
             .off-bar { height: 6px; background: #3a3a3c; border-radius: 3px; overflow: hidden; margin-top: 10px; display: none; }
             .off-bar.on { display: block; }
             .off-bar > i { display: block; height: 100%; width: 0%; background: #fff; transition: width .15s linear; }
             .off-btn { width: 100%; margin-top: 11px; border: none; border-radius: 11px; padding: 12px 14px; font-size: 13px; font-weight: 700; cursor: pointer; background: #fff; color: #000; }
             .off-btn.sec { background: #323236; color: #eee; font-weight: 600; }
             .off-btn:disabled { opacity: .5; cursor: default; }
+            .off-minor { background: none; border: none; color: #8e8e93; font-size: 11px; text-decoration: underline; padding: 8px 0 0; cursor: pointer; display: none; text-align: left; }
             .off-link { background: none; border: none; color: #ff453a; font-size: 12px; padding: 8px 0 0; cursor: pointer; display: none; }
-            .off-steps { margin: 8px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.5; color: #aaa; }
-            .off-steps li { margin-bottom: 4px; }
+            .off-steps { margin: 9px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.55; color: #d1d1d6; }
+            .off-steps li { margin-bottom: 5px; }
         `;
         document.head.appendChild(st);
 
-        // 2. Регистрируем Service Worker и записываем однодоменный скрипт воркера в кэш
         async function syncVirtualWorkerCache() {
-            if (!('caches' in window)) return;
+            if (!('caches' in window) || !window.__visionWorkerSrc) return;
             try {
-                const src = window.__visionWorkerSrc || ('const CREATE_CORE = ' + (typeof createVisionCore !== 'undefined' ? createVisionCore.toString() : 'null') + ';');
-                if (!window.__visionWorkerSrc) return;
                 const shell = await caches.open(SHELL_CACHE);
                 await shell.put(new URL('./__vision_worker__.js', location.href).href, new Response(window.__visionWorkerSrc, {
                     headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
@@ -8261,14 +8274,13 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         }
 
         if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-            navigator.serviceWorker.register('./sw.js', { scope: './' }).then(async reg => {
+            navigator.serviceWorker.register('./sw.js', { scope: './' }).then(async () => {
                 await navigator.serviceWorker.ready;
                 await syncVirtualWorkerCache();
             }).catch(e => console.warn('SW register skipped:', e));
             navigator.serviceWorker.addEventListener('controllerchange', syncVirtualWorkerCache);
         }
 
-        // 3. Добавляем иконку офлайн-режима в нижнюю панель навигации (.bottom-nav)
         const bottomNav = document.querySelector('.bottom-nav');
         const navBtn = document.createElement('div');
         navBtn.className = 'nav-item';
@@ -8277,43 +8289,45 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         navBtn.innerHTML = `<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg><i id="nav-offline-dot"></i>`;
         if (bottomNav) bottomNav.appendChild(navBtn);
 
-        // 4. Создаём шторку #offline-sheet
         const backdrop = document.createElement('div');
-        backdrop.style.cssText = 'position:fixed;inset:0;z-index:459;background:rgba(0,0,0,.5);display:none';
+        backdrop.style.cssText = 'position:fixed;inset:0;z-index:459;background:rgba(0,0,0,.55);display:none';
         const sheet = document.createElement('div');
         sheet.id = 'offline-sheet';
         sheet.innerHTML = `
             <div class="off-head"><i></i><button class="off-close" id="off-x">✕</button></div>
-            <div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:2px">${tr('Работа без интернета')}</div>
-            <div class="off-sub">${tr('Скачайте модели заранее как музыку — и пользуйтесь всеми пресетами, кистями и AI-светом в самолёте или за городом.')}</div>
+            <div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:2px" id="off-main-title">${tr('Работа без интернета')}</div>
+            <div class="off-sub" id="off-main-sub">${tr('Два коротких шага — и редактор будет открываться в самолёте или за городом без сети.')}</div>
 
-            <div class="off-card">
-                <div class="off-row">
-                    <span>${tr('Базовый редактор')}</span>
-                    <span class="off-pill ok" id="off-shell-pill">✓ ${tr('В памяти')}</span>
+            <div id="off-cards">
+                <div class="off-card" id="off-pwa-card">
+                    <div class="off-row">
+                        <span id="off-pwa-title">${tr('Шаг 1 из 2 · Иконка на экран «Домой»')}</span>
+                        <span class="off-pill" id="off-pwa-pill">PWA</span>
+                    </div>
+                    <div class="off-sub" id="off-pwa-desc"></div>
+                    <button class="off-btn" id="off-pwa-btn" style="display:none"></button>
+                    <ol class="off-steps" id="off-pwa-steps" style="display:none"></ol>
                 </div>
-                <div class="off-sub">${tr('Все 70+ пресетов, кривые, HSL, кроп и кисти (~0.5 МБ) сохраняются автоматически.')}</div>
-            </div>
 
-            <div class="off-card">
-                <div class="off-row">
-                    <span>${tr('AI-маски и 3D-глубина')}</span>
-                    <span class="off-pill" id="off-ai-pill">~55 МБ</span>
+                <div class="off-card" id="off-ai-card">
+                    <div class="off-row">
+                        <span id="off-ai-title">${tr('Шаг 2 из 2 · AI-модели')}</span>
+                        <span class="off-pill" id="off-ai-pill">~55 МБ</span>
+                    </div>
+                    <div class="off-sub" id="off-ai-desc"></div>
+                    <div class="off-bar" id="off-bar"><i id="off-bar-fill"></i></div>
+                    <button class="off-btn" id="off-dl-btn">${tr('⬇ Скачать AI-модели для офлайна (~55 МБ)')}</button>
+                    <button class="off-minor" id="off-force-dl-btn"></button>
+                    <button class="off-link" id="off-clear-btn">${tr('Очистить скачанные AI-модели')}</button>
                 </div>
-                <div class="off-sub" id="off-ai-desc">${tr('Распознавание человека, кожи, волос и глубины кадра для умной вспышки и масок.')}</div>
-                <div class="off-bar" id="off-bar"><i id="off-bar-fill"></i></div>
-                <button class="off-btn" id="off-dl-btn">${tr('Скачать AI-модели для офлайна')}</button>
-                <button class="off-link" id="off-clear-btn">${tr('Очистить скачанные AI-модели')}</button>
-            </div>
 
-            <div class="off-card" id="off-pwa-card">
-                <div class="off-row">
-                    <span>${tr('Запуск в авиарежиме')}</span>
-                    <span class="off-pill" id="off-pwa-pill">PWA</span>
+                <div class="off-card" id="off-base-card" style="order:3">
+                    <div class="off-row">
+                        <span>${tr('Базовый редактор')}</span>
+                        <span class="off-pill ok">✓ ${tr('В памяти')}</span>
+                    </div>
+                    <div class="off-sub">${tr('Все 70+ пресетов, кривые, HSL, кроп и кисти (~0.5 МБ) сохраняются автоматически.')}</div>
                 </div>
-                <div class="off-sub" id="off-pwa-desc"></div>
-                <button class="off-btn sec" id="off-pwa-btn" style="display:none"></button>
-                <ol class="off-steps" id="off-pwa-steps" style="display:none"></ol>
             </div>
         `;
         document.body.appendChild(backdrop);
@@ -8331,13 +8345,14 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         });
         window.addEventListener('appinstalled', () => {
             deferredInstallPrompt = null;
-            if (typeof toast === 'function') toast(tr('Приложение добавлено на экран Домой'));
+            if (typeof toast === 'function') toast(tr('Иконка добавлена! Откройте её на экране Домой для загрузки AI.'));
             refreshOfflineUI();
         });
 
         const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
         const isInTelegram = () => Boolean(tg && tg.initData);
         const isIos = () => /iPhone|iPad|iPod/i.test(navigator.userAgent);
+        const isMobile = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
         const isAiReady = () => localStorage.getItem('pe_ai_offline_ready') === '1';
 
         async function getStorageMB() {
@@ -8353,71 +8368,69 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         function updateNavDot() {
             dotEl.className = '';
             if (isDownloading) dotEl.classList.add('busy');
-            else if (isAiReady()) dotEl.classList.add('ready');
+            else if (isAiReady() && (isStandalone() || !isMobile())) dotEl.classList.add('ready');
             else if (!navigator.onLine) dotEl.classList.add('warn');
         }
 
         async function refreshOfflineUI() {
             updateNavDot();
+            const standalone = isStandalone();
+            const inTg = isInTelegram();
+            const mobile = isMobile();
             const ready = isAiReady();
-            const aiPill = el('off-ai-pill'), aiDesc = el('off-ai-desc'), dlBtn = el('off-dl-btn'), clrBtn = el('off-clear-btn');
 
-            if (!isDownloading) {
-                if (ready) {
-                    const mb = await getStorageMB();
-                    aiPill.textContent = '✓ ' + tr('Скачано');
-                    aiPill.classList.add('ok');
-                    aiDesc.textContent = tr('Все нейросети сохранены на телефоне и работают без интернета') + (mb ? ` (${mb} МБ).` : '.');
-                    dlBtn.textContent = tr('Проверить / обновить модели');
-                    dlBtn.classList.add('sec');
-                    dlBtn.disabled = !navigator.onLine;
-                    clrBtn.style.display = 'inline-block';
-                } else {
-                    aiPill.textContent = '~55 МБ';
-                    aiPill.classList.remove('ok');
-                    aiDesc.textContent = navigator.onLine
-                        ? tr('Распознавание человека, кожи, волос и глубины кадра для умной вспышки и масок.')
-                        : tr('Нет сети: базовый редактор работает, но для загрузки AI-моделей нужно подключение.');
-                    dlBtn.textContent = tr('Скачать AI-модели для офлайна');
-                    dlBtn.classList.remove('sec');
-                    dlBtn.disabled = !navigator.onLine;
-                    clrBtn.style.display = 'none';
-                }
-            }
+            // Нужно ли сначала увести пользователя на установку иконки, чтобы не качать 55 МБ дважды
+            const installFirstMode = !standalone && (inTg || mobile);
 
-            // Блок установки на экран «Домой» в зависимости от среды запуска
-            const pwaPill = el('off-pwa-pill'), pwaDesc = el('off-pwa-desc'), pwaBtn = el('off-pwa-btn'), pwaSteps = el('off-pwa-steps');
+            const pwaCard = el('off-pwa-card'), aiCard = el('off-ai-card');
+            const pwaTitle = el('off-pwa-title'), pwaPill = el('off-pwa-pill'), pwaDesc = el('off-pwa-desc');
+            const pwaBtn = el('off-pwa-btn'), pwaSteps = el('off-pwa-steps');
+            const aiTitle = el('off-ai-title'), aiPill = el('off-ai-pill'), aiDesc = el('off-ai-desc');
+            const dlBtn = el('off-dl-btn'), forceBtn = el('off-force-dl-btn'), clrBtn = el('off-clear-btn');
+
+            pwaCard.style.order = installFirstMode ? '1' : '2';
+            aiCard.style.order = installFirstMode ? '2' : '1';
+            pwaCard.classList.toggle('primary', installFirstMode);
+            aiCard.classList.toggle('primary', !installFirstMode && !ready);
+
+            el('off-main-sub').textContent = (standalone && ready)
+                ? tr('Офлайн-версия полностью настроена: все пресеты и нейросети работают без сети.')
+                : tr('Два коротких шага — и редактор будет открываться в самолёте или за городом без сети.');
+
+            // --- Карточка установки (Шаг 1) ---
             pwaBtn.style.display = 'none';
             pwaSteps.style.display = 'none';
+            pwaPill.className = 'off-pill';
 
-            if (isStandalone()) {
+            if (standalone) {
+                pwaTitle.textContent = tr('Иконка на экране «Домой»');
                 pwaPill.textContent = '✓ ' + tr('Установлено');
                 pwaPill.classList.add('ok');
-                pwaDesc.textContent = tr('Редактор запущен как отдельное приложение и открывается в любой момент даже в авиарежиме.');
-            } else if (isInTelegram()) {
-                pwaPill.textContent = 'Telegram';
-                pwaPill.classList.remove('ok');
-                pwaDesc.textContent = tr('Внутри Telegram боты не открываются без связи с сервером. Чтобы запускать редактор в полном авиарежиме:');
-                pwaSteps.style.display = 'block';
-                pwaSteps.innerHTML = `
-                    <li>${tr('Нажмите кнопку ниже — редактор откроется в Safari / Chrome (ваш статус подписки перенесётся автоматически).')}</li>
-                    <li>${tr('В браузере добавьте иконку «На экран Домой» и один раз нажмите «Скачать AI-модели».')}</li>`;
+                pwaDesc.textContent = tr('Шаг 1 выполнен: редактор запускается напрямую из памяти телефона даже в авиарежиме.');
+            } else if (inTg) {
+                pwaTitle.textContent = tr('Шаг 1 из 2 · Вынесите иконку');
+                pwaPill.textContent = tr('Сейчас');
+                pwaPill.classList.add('step');
+                pwaDesc.textContent = tr('Внутри Telegram боты не открываются без связи с сервером. Откройте редактор в системном браузере — окно установки раскроется там автоматически:');
                 pwaBtn.style.display = 'block';
-                pwaBtn.textContent = tr('Открыть в браузере для установки');
+                pwaBtn.className = 'off-btn';
+                pwaBtn.textContent = tr('1. Открыть в браузере для установки ↗');
                 pwaBtn.onclick = () => {
                     const base = location.origin + location.pathname;
-                    const targetUrl = offlinePassToken ? (base + '#ot=' + encodeURIComponent(offlinePassToken)) : base;
-                    try {
-                        if (tg && tg.openLink) { tg.openLink(targetUrl); return; }
-                    } catch (_) {}
+                    const p = new URLSearchParams();
+                    p.set('install', '1');
+                    if (offlinePassToken) p.set('ot', offlinePassToken);
+                    const targetUrl = base + '?' + p.toString();
+                    try { if (tg && tg.openLink) { tg.openLink(targetUrl); return; } } catch (_) {}
                     window.open(targetUrl, '_blank');
                 };
             } else if (deferredInstallPrompt) {
-                pwaPill.textContent = tr('Доступно');
-                pwaPill.classList.remove('ok');
-                pwaDesc.textContent = tr('Установите иконку редактора на главный экран телефона, чтобы открывать его в один тап без интернета.');
+                pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
+                pwaPill.textContent = tr('Сейчас');
+                pwaPill.classList.add('step');
+                pwaDesc.textContent = tr('Нажмите кнопку ниже, чтобы добавить иконку Photo Editor на рабочий стол телефона, а затем откройте её:');
                 pwaBtn.style.display = 'block';
-                pwaBtn.className = 'off-btn';
+                pwaBtn.className = installFirstMode ? 'off-btn' : 'off-btn sec';
                 pwaBtn.textContent = tr('📲 Установить на главный экран');
                 pwaBtn.onclick = async () => {
                     if (!deferredInstallPrompt) return;
@@ -8427,27 +8440,76 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     refreshOfflineUI();
                 };
             } else if (isIos()) {
-                pwaPill.textContent = 'iPhone / iPad';
-                pwaPill.classList.remove('ok');
-                pwaDesc.textContent = tr('Чтобы открывать редактор в самолёте без сети, добавьте его на экран «Домой»:');
+                pwaTitle.textContent = tr('Шаг 1 из 2 · Добавьте на экран «Домой»');
+                pwaPill.textContent = 'Safari';
+                pwaPill.classList.add('step');
+                pwaDesc.textContent = tr('Выполните 3 нажатия в Safari, чтобы создать офлайн-иконку (ваш статус подписки уже привязан к этой странице):');
                 pwaSteps.style.display = 'block';
                 pwaSteps.innerHTML = `
-                    <li>${tr('Нажмите кнопку «Поделиться» (квадрат со стрелкой ↑) внизу или вверху Safari.')}</li>
-                    <li>${tr('Выберите пункт «На экран Домой» → «Добавить».')}</li>
-                    <li>${tr('Откройте новую иконку и нажмите «Скачать AI-модели» выше.')}</li>`;
+                    <li>${tr('Нажмите иконку <b>«Поделиться»</b> (квадрат со стрелкой ↑ в панели Safari).')}</li>
+                    <li>${tr('Прокрутите меню и выберите <b>«На экран Домой»</b> → <b>«Добавить»</b>.')}</li>
+                    <li>${tr('Откройте новую иконку <b>Photo Editor</b> на экране телефона — она сразу предложит скачать AI-модели.')}</li>`;
             } else {
+                pwaTitle.textContent = mobile ? tr('Шаг 1 из 2 · Добавьте на экран «Домой»') : tr('Установка отдельного окна');
                 pwaPill.textContent = tr('Браузер');
-                pwaPill.classList.remove('ok');
-                pwaDesc.textContent = tr('Откройте меню браузера (⋮) и выберите «Установить приложение» или «Добавить на главный экран», чтобы запускать редактор без сети.');
+                if (mobile) pwaPill.classList.add('step');
+                pwaDesc.textContent = tr('Откройте меню браузера (⋮) и выберите «Установить приложение» или «Добавить на главный экран», затем запустите появившуюся иконку.');
+            }
+
+            // --- Карточка AI-моделей (Шаг 2) ---
+            if (!isDownloading) {
+                aiTitle.textContent = (standalone && ready) ? tr('AI-маски и 3D-глубина') : tr('Шаг 2 из 2 · AI-модели');
+                forceBtn.style.display = 'none';
+
+                if (ready) {
+                    const mb = await getStorageMB();
+                    aiPill.textContent = '✓ ' + tr('Скачано');
+                    aiPill.className = 'off-pill ok';
+                    aiDesc.textContent = tr('Нейросети распознавания человека, кожи и глубины сохранены в памяти и работают без интернета') + (mb ? ` (${mb} МБ).` : '.');
+                    dlBtn.style.display = installFirstMode ? 'none' : 'block';
+                    dlBtn.textContent = tr('Проверить / обновить модели');
+                    dlBtn.className = 'off-btn sec';
+                    dlBtn.disabled = !navigator.onLine;
+                    clrBtn.style.display = 'inline-block';
+                } else if (installFirstMode) {
+                    // Прячем главную кнопку 55 МБ в Telegram и мобильной вкладке, чтобы пользователь не качал модели дважды
+                    aiPill.textContent = tr('После установки');
+                    aiPill.className = 'off-pill';
+                    aiDesc.textContent = inTg
+                        ? tr('Память Telegram и браузера разделена. Чтобы не скачивать 55 МБ дважды, загрузите модели уже внутри новой иконки на экране «Домой».')
+                        : tr('Как только вы откроете иконку Photo Editor с экрана «Домой», это окно раскроется само и предложит скачать модели (~55 МБ) один раз.');
+                    dlBtn.style.display = 'none';
+                    clrBtn.style.display = 'none';
+                    if (navigator.onLine) {
+                        forceBtn.style.display = 'inline-block';
+                        forceBtn.textContent = inTg
+                            ? tr('Нужно ускорить AI только внутри Telegram? Скачать сюда (~55 МБ)')
+                            : tr('Скачать только в этот браузер без установки иконки (~55 МБ)');
+                    }
+                } else {
+                    aiPill.textContent = '~55 МБ';
+                    aiPill.className = 'off-pill step';
+                    aiDesc.textContent = navigator.onLine
+                        ? tr('Скачайте один раз как музыку — умная вспышка, маска человека и 3D-глубина будут работать в полном авиарежиме.')
+                        : tr('Нет сети: базовый редактор работает, но для первой загрузки AI-моделей включите интернет.');
+                    dlBtn.style.display = 'block';
+                    dlBtn.textContent = tr('⬇ Скачать AI-модели для офлайна (~55 МБ)');
+                    dlBtn.className = 'off-btn';
+                    dlBtn.disabled = !navigator.onLine;
+                    clrBtn.style.display = 'none';
+                }
             }
         }
 
-        // Потоковая загрузка с точным прогресс-баром в мегабайтах + контрольный прогрев нейросетей
         async function downloadAiModels() {
             if (isDownloading || !navigator.onLine) return;
             isDownloading = true;
-            const dlBtn = el('off-dl-btn'), bar = el('off-bar'), fill = el('off-bar-fill'), desc = el('off-ai-desc');
+            const dlBtn = el('off-dl-btn'), forceBtn = el('off-force-dl-btn'), bar = el('off-bar'), fill = el('off-bar-fill'), desc = el('off-ai-desc');
+            dlBtn.style.display = 'block';
+            dlBtn.className = 'off-btn sec';
             dlBtn.disabled = true;
+            dlBtn.textContent = tr('Загрузка…');
+            forceBtn.style.display = 'none';
             bar.classList.add('on');
             fill.style.width = '2%';
             updateNavDot();
@@ -8466,8 +8528,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     const existing = await aiCache.match(item.url);
                     if (existing) {
                         downloadedBytes += item.mb * 1024 * 1024;
-                        const pct = Math.min(88, Math.round((downloadedBytes / totalExpectedBytes) * 88));
-                        fill.style.width = pct + '%';
+                        fill.style.width = Math.min(88, Math.round((downloadedBytes / totalExpectedBytes) * 88)) + '%';
                         continue;
                     }
 
@@ -8500,14 +8561,10 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     } else {
                         const buf = await res.arrayBuffer();
                         downloadedBytes += buf.byteLength;
-                        await aiCache.put(item.url, new Response(buf, {
-                            status: 200,
-                            headers: { 'Content-Type': contentType }
-                        }));
+                        await aiCache.put(item.url, new Response(buf, { status: 200, headers: { 'Content-Type': contentType } }));
                     }
                 }
 
-                // Финальные 88% -> 100%: инициализируем обе модели, чтобы докачались точные WASM-файлы под чип телефона
                 fill.style.width = '92%';
                 desc.textContent = tr('Компиляция и проверка офлайн-движка (почти готово)…');
                 if (typeof window.warmOfflineAiModels === 'function') {
@@ -8516,7 +8573,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
 
                 fill.style.width = '100%';
                 localStorage.setItem('pe_ai_offline_ready', '1');
-                if (typeof toast === 'function') toast(tr('AI-модели скачаны и готовы к работе без сети'));
+                if (typeof toast === 'function') toast(tr('Готово! Все функции и AI работают без интернета'));
                 if (typeof clipHaptic === 'function') clipHaptic();
             } catch (err) {
                 console.warn('Offline download error:', err);
@@ -8537,7 +8594,16 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             refreshOfflineUI();
         }
 
+        const wt = document.getElementById('wt');
+        function dismissWalkthroughIfOpen() {
+            if (!wt || !wt.classList.contains('on')) return;
+            const skipBtn = wt.querySelector('#wt-b button:not(#wt-next)');
+            if (skipBtn) skipBtn.click();
+            else wt.classList.remove('on');
+        }
+
         function openOfflineSheet() {
+            dismissWalkthroughIfOpen();
             refreshOfflineUI();
             backdrop.style.display = 'block';
             sheet.classList.add('open');
@@ -8552,6 +8618,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         el('off-x').addEventListener('click', closeOfflineSheet);
         backdrop.addEventListener('pointerdown', closeOfflineSheet);
         el('off-dl-btn').addEventListener('click', downloadAiModels);
+        el('off-force-dl-btn').addEventListener('click', downloadAiModels);
         el('off-clear-btn').addEventListener('click', clearAiModels);
 
         window.addEventListener('online', () => { updateNavDot(); if (sheet.classList.contains('open')) refreshOfflineUI(); });
@@ -8561,8 +8628,17 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             if (sheet.classList.contains('open')) refreshOfflineUI();
         });
 
-        // 5. Добавляем финальный шаг про офлайн-версию в встроенный туториал #wt
-        const wt = document.getElementById('wt');
+        // Автооткрытие шторки: 1) в браузере сразу после клика из Telegram (?install=1), 2) при самом первом запуске новой иконки с экрана «Домой»
+        const autoOpenInBrowser = !isInTelegram() && !isStandalone() && window.__fromInstallLink;
+        const autoOpenFirstPwa = isStandalone() && !isAiReady() && !localStorage.getItem('pe_pwa_first_prompted');
+        if (autoOpenInBrowser || autoOpenFirstPwa) {
+            if (autoOpenFirstPwa) {
+                try { localStorage.setItem('pe_pwa_first_prompted', '1'); } catch (_) {}
+            }
+            setTimeout(openOfflineSheet, 180);
+        }
+
+        // Финальный слайд туториала #wt (и защита от перекрытия открытой шторки установки)
         const wtIc = document.getElementById('wt-ic');
         const wtT = document.getElementById('wt-t');
         const wtD = document.getElementById('wt-d');
@@ -8573,6 +8649,10 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             let onOffStep = false, mutLock = false;
 
             function syncTutorialDots() {
+                if (sheet.classList.contains('open') && wt.classList.contains('on')) {
+                    dismissWalkthroughIfOpen();
+                    return;
+                }
                 if (mutLock || onOffStep || !wt.classList.contains('on')) return;
                 mutLock = true;
                 try {
@@ -8594,10 +8674,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
 
             wtNext.addEventListener('click', e => {
                 if (!wt.classList.contains('on')) return;
-                if (onOffStep) {
-                    onOffStep = false; // пропускаем клик к родному обработчику закрытия туториала
-                    return;
-                }
+                if (onOffStep) { onOffStep = false; return; }
                 const origDots = Array.from(wtDots.querySelectorAll('i:not(.wt-off-dot)'));
                 const isLastOrig = origDots.length > 0 && origDots[origDots.length - 1].classList.contains('on');
                 if (!isLastOrig) return;
@@ -8610,7 +8687,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
                     wtDots.querySelectorAll('i').forEach(d => d.classList.toggle('on', d.classList.contains('wt-off-dot')));
                     wtIc.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg>`;
                     wtT.textContent = tr('Работа без интернета');
-                    wtD.innerHTML = `${tr('Нажмите на иконку облака со стрелкой в нижней панели, чтобы <b>скачать AI-модели</b> на телефон заранее (как музыку) и вынести иконку редактора на экран «Домой» для работы в самолёте без сети.')}<br><button type="button" id="wt-open-off" style="margin-top:10px;background:#2a2a2c;border:1px solid #444;color:#fff;border-radius:10px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer">${tr('Открыть настройки офлайна')}</button>`;
+                    wtD.innerHTML = `${tr('Нажмите на иконку облака со стрелкой в нижней панели, чтобы за минуту вынести иконку редактора на экран «Домой» и скачать AI-модели для работы в самолёте без сети.')}<br><button type="button" id="wt-open-off" style="margin-top:10px;background:#2a2a2c;border:1px solid #444;color:#fff;border-radius:10px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer">${tr('Настроить офлайн-режим')}</button>`;
                     wtNext.textContent = tr('Готово');
                     const openBtn = document.getElementById('wt-open-off');
                     if (openBtn) openBtn.onclick = () => { onOffStep = false; wtNext.click(); openOfflineSheet(); };
