@@ -2072,12 +2072,121 @@
         return s;
     }
 
+// ===================== Общий Ping-Pong FBO для всех GPU пост-эффектов =====================
+    function getPostChain(canvas) {
+        if (canvas._postChain !== undefined) return canvas._postChain;
+        const gl = canvas._ && canvas._.gl;
+        if (!gl) return (canvas._postChain = null);
+
+        function makeTarget(w, h) {
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            const fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            return { tex, fbo, w, h };
+        }
+
+        const C = { w: 0, h: 0, a: null, b: null };
+        C.ensure = function (w, h, needTwo) {
+            if (C.w !== w || C.h !== h) { C.release(); C.w = w; C.h = h; }
+            if (!C.a) C.a = makeTarget(w, h);
+            if (needTwo && !C.b) C.b = makeTarget(w, h);
+        };
+        C.release = function () {
+            [C.a, C.b].forEach(t => { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } });
+            C.a = C.b = null; C.w = C.h = 0;
+        };
+        return (canvas._postChain = C);
+    }
+
+    // Направляет финальный блит glfx.update() сразу в FBO без лишнего чтения с экрана
+    function glfxUpdateTo(canvas, targetFbo) {
+        if (!targetFbo) { canvas.update(); return; }
+        const gl = canvas._ && canvas._.gl;
+        const origBind = gl.bindFramebuffer;
+        let redirected = false;
+        try {
+            gl.bindFramebuffer = function (target, fb) {
+                return origBind.call(gl, target, fb === null ? targetFbo : fb);
+            };
+            redirected = true;
+        } catch (e) { redirected = false; }
+
+        if (redirected) {
+            try {
+                origBind.call(gl, gl.FRAMEBUFFER, targetFbo);
+                gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+                canvas.update();
+            } finally {
+                delete gl.bindFramebuffer;
+                origBind.call(gl, gl.FRAMEBUFFER, null);
+            }
+        } else {
+            canvas.update();
+            origBind.call(gl, gl.FRAMEBUFFER, null);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, canvas._postChain.a.tex);
+            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+        }
+    }
+
+    function runPostChain(canvas, passes) {
+        if (!passes.length) { canvas.update(); return; }
+        const gl = canvas._ && canvas._.gl;
+        const dw = gl && gl.drawingBufferWidth, dh = gl && gl.drawingBufferHeight;
+        const chain = getPostChain(canvas);
+        if (!chain || !dw || !dh) { canvas.update(); return; }
+
+        chain.ensure(dw, dh, passes.length > 1);
+        glfxUpdateTo(canvas, chain.a.fbo);
+
+        let src = chain.a, dst = chain.b;
+        for (let i = 0; i < passes.length; i++) {
+            const isLast = i === passes.length - 1;
+            passes[i](src.tex, isLast ? null : dst.fbo);
+            if (!isLast) { const tmp = src; src = dst; dst = tmp; }
+        }
+    }
+
+    // Резервный запуск одиночного пост-прохода, если функцию вызвали вне applyFiltersToCanvas
+    function runStandalonePass(canvas, fn) {
+        const gl = canvas._ && canvas._.gl;
+        const dw = gl && gl.drawingBufferWidth, dh = gl && gl.drawingBufferHeight;
+        const chain = getPostChain(canvas);
+        if (!chain || !dw || !dh) return;
+        chain.ensure(dw, dh, false);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, chain.a.tex);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
+        fn(chain.a.tex, null);
+    }
+
+    function releaseCanvasGpuTemp(canvas, fullDispose) {
+        if (!canvas) return;
+        if (canvas._postChain) { try { canvas._postChain.release(); } catch (e) {} if (fullDispose) canvas._postChain = null; }
+        ['_bloomRenderer', '_halRenderer', '_hslRenderer', '_flashRenderer', '_fxRenderer'].forEach(k => {
+            const r = canvas[k];
+            if (!r) return;
+            try {
+                if (fullDispose && r.dispose) r.dispose();
+                else if (r.release) r.release();
+            } catch (e) {}
+            if (fullDispose) canvas[k] = null;
+        });
+    }
+
     function createBloomRenderer(canvas) {
         const gl = canvas._ && canvas._.gl;
         if (!gl) return null;
         const T = BLOOM_TUNING, N = T.levels;
-        const attrs = gl.getContextAttributes();
-        const frameFormat = (attrs && attrs.alpha === false) ? gl.RGB : gl.RGBA;
 
         function compile(type, srcText) {
             const sh = gl.createShader(type);
@@ -2099,7 +2208,7 @@
         }
 
         const compNames = ['S', 'k', 'sat', 'cap'];
-        for (let i = 0; i < N; i++) { compNames.push('L' + i, 'w' + i, 't' + i); }
+        for (let i = 0; i < N; i++) compNames.push('L' + i, 'w' + i, 't' + i);
         const prog = {
             bright: makeProgram(BLOOM_FS_BRIGHT, ['tex', 'px', 'thr', 'knee']),
             down:   makeProgram(BLOOM_FS_DOWN, ['tex', 'px']),
@@ -2111,18 +2220,14 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 
-        function makeTexture(w, h, format) {
+        function makeTarget(w, h) {
             const tex = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, gl.UNSIGNED_BYTE, null);
-            return tex;
-        }
-        function makeTarget(w, h) {
-            const tex = makeTexture(w, h, gl.RGBA);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
             const fbo = gl.createFramebuffer();
             gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -2130,18 +2235,15 @@
         }
         function freeTarget(t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
 
-        const R = { frameTex: null, w: 0, h: 0, lv: [], tm: [] };
-
+        const R = { w: 0, h: 0, lv: [], tm: [] };
         function release() {
-            if (R.frameTex) gl.deleteTexture(R.frameTex);
             R.lv.forEach(freeTarget); R.tm.forEach(freeTarget);
-            R.frameTex = null; R.lv = []; R.tm = [];
+            R.lv = []; R.tm = []; R.w = 0; R.h = 0;
         }
         function ensure(w, h) {
-            if (R.w === w && R.h === h && R.frameTex) return;
+            if (R.w === w && R.h === h && R.lv.length) return;
             release();
             R.w = w; R.h = h;
-            R.frameTex = makeTexture(w, h, frameFormat);
             for (let i = 0; i < N; i++) {
                 const lw = Math.max(2, Math.round(w / Math.pow(2, i + 2)));
                 const lh = Math.max(2, Math.round(h / Math.pow(2, i + 2)));
@@ -2150,9 +2252,9 @@
             }
         }
         function bindTex(unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
-        function pass(pr, target, w, h, setup) {
+        function pass(pr, targetFbo, w, h, setup) {
             gl.useProgram(pr.p);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fbo : null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo || null);
             gl.viewport(0, 0, w, h);
             setup(pr.u);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -2160,15 +2262,15 @@
         function blur(i) {
             const a = R.lv[i], b = R.tm[i];
             bindTex(0, a.tex);
-            pass(prog.blur, b, b.w, b.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 1 / a.w, 0); });
+            pass(prog.blur, b.fbo, b.w, b.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 1 / a.w, 0); });
             bindTex(0, b.tex);
-            pass(prog.blur, a, a.w, a.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 0, 1 / a.h); });
+            pass(prog.blur, a.fbo, a.w, a.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 0, 1 / a.h); });
         }
         const smooth = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
 
-        R.render = function (strength, size, range) {
+        R.render = function (strength, size, range, srcTex, dstFbo) {
             const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
-            if (!dw || !dh) return;
+            if (!dw || !dh || !srcTex) return;
             ensure(dw, dh);
 
             gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
@@ -2176,34 +2278,27 @@
             gl.enableVertexAttribArray(0);
             gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-            // 1) grab the frame glfx has just drawn to the canvas
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            bindTex(0, R.frameTex);
-            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
-
-            // 2) bright-pass into the first (1/4-size) level
+            bindTex(0, srcTex);
             const thr = T.thrBase - T.thrSpan * Math.pow(range, T.thrPow);
             const knee = T.kneeBase + T.kneeSpan * range;
             const l0 = R.lv[0];
-            pass(prog.bright, l0, l0.w, l0.h, u => {
+            pass(prog.bright, l0.fbo, l0.w, l0.h, u => {
                 gl.uniform1i(u.tex, 0); gl.uniform2f(u.px, 1 / dw, 1 / dh); gl.uniform1f(u.thr, thr); gl.uniform1f(u.knee, knee);
             });
             blur(0);
 
-            // 3) gaussian chain: every level is half the size of the previous one
             for (let i = 1; i < N; i++) {
                 const prev = R.lv[i - 1], cur = R.lv[i];
                 bindTex(0, prev.tex);
-                pass(prog.down, cur, cur.w, cur.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.px, 1 / prev.w, 1 / prev.h); });
+                pass(prog.down, cur.fbo, cur.w, cur.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.px, 1 / prev.w, 1 / prev.h); });
                 blur(i);
             }
 
-            // 4) Size → which scales contribute; Strength → overall amount
             const z = Math.pow(size, T.sizePow) * (N - 1);
             const k = T.strengthGain * Math.pow(strength, T.strengthPow) * smooth(0, T.sizeFade, size) * (1 - T.rangeComp * smooth(0.5, 1.0, range));
-            bindTex(0, R.frameTex);
+            bindTex(0, srcTex);
             for (let i = 0; i < N; i++) bindTex(i + 1, R.lv[i].tex);
-            pass(prog.comp, null, dw, dh, u => {
+            pass(prog.comp, dstFbo, dw, dh, u => {
                 gl.uniform1i(u.S, 0);
                 gl.uniform1f(u.k, k);
                 gl.uniform1f(u.sat, T.glowSat);
@@ -2215,13 +2310,12 @@
                 }
             });
 
-            // leave GL the way glfx expects it
             for (let i = 1; i <= N; i++) bindTex(i, null);
             bindTex(0, null);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, dw, dh);
         };
-
+        R.release = release;
         R.dispose = function () {
             release();
             Object.keys(prog).forEach(k => gl.deleteProgram(prog[k].p));
@@ -2230,43 +2324,39 @@
         return R;
     }
 
-    function applyBloom(canvas, strength, size, range) {
+    function applyBloom(canvas, strength, size, range, srcTex, dstFbo) {
         let r = canvas._bloomRenderer;
         if (r === undefined) {
             try { r = createBloomRenderer(canvas); } catch (e) { console.warn('Bloom unavailable:', e); r = null; }
             canvas._bloomRenderer = r;
         }
         if (!r) return;
-        try { r.render(strength, size, range); } catch (e) { console.warn('Bloom failed:', e); }
-        // the preview canvas keeps its GPU buffers; one-off export canvases free them right away
-        if (canvas !== glCanvas) { try { r.dispose(); } catch (e) {} canvas._bloomRenderer = null; }
+        try {
+            if (srcTex) r.render(strength, size, range, srcTex, dstFbo);
+            else runStandalonePass(canvas, (s, d) => r.render(strength, size, range, s, d));
+        } catch (e) { console.warn('Bloom failed:', e); }
     }
 
-
     // ===================== Ореол (Halation) — GPU post-pass =====================
-    // Film halation: light from bright highlights bounces off the film base and exposes the emulsion again,
-    // leaving a red-orange glow around them. Same trick as Bloom (runs on glfx's own WebGL context after update()):
-    //   1) mono bright-pass (Range = threshold)  2) multi-scale gaussian chain (Size = spread)
-    //   3) tint the glow red-orange (Оттенок rotates the tint) and screen-blend it back (Сила = amount)
     const HAL_TUNING = {
-        levels: 6,                       // blur scales: 1/2, 1/4 … 1/64 of the image
-        thrBase: 0.92, thrSpan: 0.80, thrPow: 1.5,     // Range 0 → only the brightest pixels … Range 12 → most highlights
-        kneeBase: 0.04, kneeSpan: 0.08,                // softness of the threshold
-        sizePow: 0.85,                   // Size curve
-        sizeFade: 0.08,                  // Size ≈ 0 → no halo at all
-        gains: [1.0, 1.0, 1.0, 1.0, 0.95, 0.9],        // per-scale gain
-        strengthGain: 9.0, strengthPow: 1.2,           // Сила curve
-        glowMax: 0.95,                   // halo never fully saturates
-        hueBase: 10,                     // Оттенок 0 = red-orange (10°)
-        hueNeg: 85, huePos: 45           // Оттенок -12 → violet (285°) … +12 → amber (55°)
+        levels: 6,
+        thrBase: 0.92, thrSpan: 0.80, thrPow: 1.5,
+        kneeBase: 0.04, kneeSpan: 0.08,
+        sizePow: 0.85,
+        sizeFade: 0.08,
+        gains: [1.0, 1.0, 1.0, 1.0, 0.95, 0.9],
+        strengthGain: 9.0, strengthPow: 1.2,
+        glowMax: 0.95,
+        hueBase: 10,
+        hueNeg: 85, huePos: 45
     };
-    const HAL_UI_MAX = 12;   // sliders show 0.0 … 12.0 (Оттенок −12.0 … +12.0); settings store 0…1 (−1…1)
+    const HAL_UI_MAX = 12;
 
     function halHueDeg(v) {
         const T = HAL_TUNING;
         return ((T.hueBase + (v < 0 ? v * T.hueNeg : v * T.huePos)) % 360 + 360) % 360;
     }
-    function halTintRGB(v) {                 // HSL(h, 100%, 50%) → rgb 0…1
+    function halTintRGB(v) {
         const h = halHueDeg(v) / 60;
         const x = 1 - Math.abs(h % 2 - 1);
         const i = Math.floor(h) % 6;
@@ -2297,10 +2387,10 @@
         s += 'void main(){\n vec3 base = texture2D(S, uv).rgb;\n float g = 0.0;\n';
         for (let i = 0; i < n; i++) s += ` if (w${i} > 0.0) g += smp(L${i}, t${i}) * w${i};\n`;
         s += ` g *= k;
-            vec3 hot = mix(tint, vec3(1.0, 0.8, 0.55), 0.5);          // the halo is a bit hotter close to the light source
+            vec3 hot = mix(tint, vec3(1.0, 0.8, 0.55), 0.5);
             vec3 col = mix(tint, hot, smoothstep(0.35, 1.3, g));
             vec3 glow = col * g;
-            glow = cap * (1.0 - exp(-glow / cap));                    // soft roll-off with a ceiling
+            glow = cap * (1.0 - exp(-glow / cap));
             gl_FragColor = vec4(1.0 - (1.0 - base) * (1.0 - glow), 1.0);
         }`;
         return s;
@@ -2310,8 +2400,6 @@
         const gl = canvas._ && canvas._.gl;
         if (!gl) return null;
         const T = HAL_TUNING, N = T.levels;
-        const attrs = gl.getContextAttributes();
-        const frameFormat = (attrs && attrs.alpha === false) ? gl.RGB : gl.RGBA;
 
         function compile(type, srcText) {
             const sh = gl.createShader(type);
@@ -2333,7 +2421,7 @@
         }
 
         const compNames = ['S', 'k', 'tint', 'cap'];
-        for (let i = 0; i < N; i++) { compNames.push('L' + i, 'w' + i, 't' + i); }
+        for (let i = 0; i < N; i++) compNames.push('L' + i, 'w' + i, 't' + i);
         const prog = {
             bright: makeProgram(HAL_FS_BRIGHT, ['tex', 'px', 'thr', 'knee']),
             down:   makeProgram(BLOOM_FS_DOWN, ['tex', 'px']),
@@ -2345,18 +2433,14 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 
-        function makeTexture(w, h, format) {
+        function makeTarget(w, h) {
             const tex = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, gl.UNSIGNED_BYTE, null);
-            return tex;
-        }
-        function makeTarget(w, h) {
-            const tex = makeTexture(w, h, gl.RGBA);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
             const fbo = gl.createFramebuffer();
             gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -2364,17 +2448,15 @@
         }
         function freeTarget(t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
 
-        const R = { frameTex: null, w: 0, h: 0, lv: [], tm: [] };
+        const R = { w: 0, h: 0, lv: [], tm: [] };
         function release() {
-            if (R.frameTex) gl.deleteTexture(R.frameTex);
             R.lv.forEach(freeTarget); R.tm.forEach(freeTarget);
-            R.frameTex = null; R.lv = []; R.tm = [];
+            R.lv = []; R.tm = []; R.w = 0; R.h = 0;
         }
         function ensure(w, h) {
-            if (R.w === w && R.h === h && R.frameTex) return;
+            if (R.w === w && R.h === h && R.lv.length) return;
             release();
             R.w = w; R.h = h;
-            R.frameTex = makeTexture(w, h, frameFormat);
             for (let i = 0; i < N; i++) {
                 const lw = Math.max(2, Math.round(w / Math.pow(2, i + 1)));
                 const lh = Math.max(2, Math.round(h / Math.pow(2, i + 1)));
@@ -2383,9 +2465,9 @@
             }
         }
         function bindTex(unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
-        function pass(pr, target, w, h, setup) {
+        function pass(pr, targetFbo, w, h, setup) {
             gl.useProgram(pr.p);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fbo : null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo || null);
             gl.viewport(0, 0, w, h);
             setup(pr.u);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -2393,15 +2475,15 @@
         function blur(i) {
             const a = R.lv[i], b = R.tm[i];
             bindTex(0, a.tex);
-            pass(prog.blur, b, b.w, b.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 1 / a.w, 0); });
+            pass(prog.blur, b.fbo, b.w, b.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 1 / a.w, 0); });
             bindTex(0, b.tex);
-            pass(prog.blur, a, a.w, a.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 0, 1 / a.h); });
+            pass(prog.blur, a.fbo, a.w, a.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.dir, 0, 1 / a.h); });
         }
         const smooth = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
 
-        R.render = function (strength, size, range, hue) {
+        R.render = function (strength, size, range, hue, srcTex, dstFbo) {
             const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
-            if (!dw || !dh) return;
+            if (!dw || !dh || !srcTex) return;
             ensure(dw, dh);
 
             gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
@@ -2409,35 +2491,28 @@
             gl.enableVertexAttribArray(0);
             gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-            // 1) grab the frame glfx has just drawn to the canvas
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            bindTex(0, R.frameTex);
-            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
-
-            // 2) bright-pass into the first (1/2-size) level
+            bindTex(0, srcTex);
             const thr = T.thrBase - T.thrSpan * Math.pow(range, T.thrPow);
             const knee = T.kneeBase + T.kneeSpan * range;
             const l0 = R.lv[0];
-            pass(prog.bright, l0, l0.w, l0.h, u => {
+            pass(prog.bright, l0.fbo, l0.w, l0.h, u => {
                 gl.uniform1i(u.tex, 0); gl.uniform2f(u.px, 1 / dw, 1 / dh); gl.uniform1f(u.thr, thr); gl.uniform1f(u.knee, knee);
             });
             blur(0);
 
-            // 3) gaussian chain: every level is half the size of the previous one
             for (let i = 1; i < N; i++) {
                 const prev = R.lv[i - 1], cur = R.lv[i];
                 bindTex(0, prev.tex);
-                pass(prog.down, cur, cur.w, cur.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.px, 1 / prev.w, 1 / prev.h); });
+                pass(prog.down, cur.fbo, cur.w, cur.h, u => { gl.uniform1i(u.tex, 0); gl.uniform2f(u.px, 1 / prev.w, 1 / prev.h); });
                 blur(i);
             }
 
-            // 4) Размер → which scales contribute; Сила → overall amount; Оттенок → tint of the halo
             const z = Math.pow(size, T.sizePow) * (N - 1);
             const k = T.strengthGain * Math.pow(strength, T.strengthPow) * smooth(0, T.sizeFade, size);
             const tint = halTintRGB(hue);
-            bindTex(0, R.frameTex);
+            bindTex(0, srcTex);
             for (let i = 0; i < N; i++) bindTex(i + 1, R.lv[i].tex);
-            pass(prog.comp, null, dw, dh, u => {
+            pass(prog.comp, dstFbo, dw, dh, u => {
                 gl.uniform1i(u.S, 0);
                 gl.uniform1f(u.k, k);
                 gl.uniform3f(u.tint, tint[0], tint[1], tint[2]);
@@ -2449,13 +2524,12 @@
                 }
             });
 
-            // leave GL the way glfx expects it
             for (let i = 1; i <= N; i++) bindTex(i, null);
             bindTex(0, null);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, dw, dh);
         };
-
+        R.release = release;
         R.dispose = function () {
             release();
             Object.keys(prog).forEach(k => gl.deleteProgram(prog[k].p));
@@ -2464,32 +2538,29 @@
         return R;
     }
 
-    function applyHalation(canvas, strength, size, range, hue) {
+    function applyHalation(canvas, strength, size, range, hue, srcTex, dstFbo) {
         let r = canvas._halRenderer;
         if (r === undefined) {
             try { r = createHalationRenderer(canvas); } catch (e) { console.warn('Halation unavailable:', e); r = null; }
             canvas._halRenderer = r;
         }
         if (!r) return;
-        try { r.render(strength, size, range, hue); } catch (e) { console.warn('Halation failed:', e); }
-        // the preview canvas keeps its GPU buffers; one-off export canvases free them right away
-        if (canvas !== glCanvas) { try { r.dispose(); } catch (e) {} canvas._halRenderer = null; }
+        try {
+            if (srcTex) r.render(strength, size, range, hue, srcTex, dstFbo);
+            else runStandalonePass(canvas, (s, d) => r.render(strength, size, range, hue, s, d));
+        } catch (e) { console.warn('Halation failed:', e); }
     }
 
-
     // ===================== HSL — GPU post-pass =====================
-    // glfx.js has no per-hue colour tool, so HSL runs on glfx's own WebGL context right after update()
-    // (same trick as Bloom): every pixel is converted to HSL, the adjustments of the two nearest colour
-    // channels are blended smoothly by the pixel's hue, then the pixel is converted back.
     const HSL_TUNING = {
-        hueRange: 30,      // ±12 on the slider = ±30° hue shift
-        satBoost: 1.5,     // +12 saturation ≈ x2.5 (clamped), -12 = fully desaturated
-        lightAmt: 0.5,     // ±12 lightness moves L half-way to white / black
-        chromaKnee: 0.1    // near-grey pixels have no stable hue → fade hue/lightness edits out below this chroma
+        hueRange: 30,
+        satBoost: 1.5,
+        lightAmt: 0.5,
+        chromaKnee: 0.1
     };
-    const HSL_UI_MAX = 12;   // sliders show -12.0 … +12.0; settings store -1 … 1
+    const HSL_UI_MAX = 12;
 
-   function hslFragmentSource() {
+    function hslFragmentSource() {
         const n = HSL_COLORS.length;
         const f = v => v.toFixed(6);
         let s = 'uniform sampler2D tex;\nuniform vec4 uTune;\n';
@@ -2526,7 +2597,6 @@
             float h = hsl.x;
             vec3 adj = a0;
         `;
-        // piecewise blend between neighbouring colour centres (the last segment wraps back to red)
         for (let i = 0; i < n; i++) {
             const lo = HSL_COLORS[i].h / 360;
             const hi = i === n - 1 ? 1.0 : HSL_COLORS[i + 1].h / 360;
@@ -2546,7 +2616,6 @@
         return s;
     }
 
-    // JS twin of the shader maths for a single colour — used to paint the "after" half of the swatches
     function hslAdjustColor(h, s, l, ah, as, al) {
         const T = HSL_TUNING;
         const nh = ((h + ah * T.hueRange) % 360 + 360) % 360;
@@ -2555,7 +2624,6 @@
         return [nh, ns, nl];
     }
 
-    // sums preset + user values (clamped to -1…1); null when nothing is adjusted
     function hslCollect(base, add) {
         const out = new Float32Array(HSL_COLORS.length * 3);
         let any = false;
@@ -2573,8 +2641,6 @@
         const gl = canvas._ && canvas._.gl;
         if (!gl) return null;
         const n = HSL_COLORS.length;
-        const attrs = gl.getContextAttributes();
-        const frameFormat = (attrs && attrs.alpha === false) ? gl.RGB : gl.RGBA;
 
         function compile(type, srcText) {
             const sh = gl.createShader(type);
@@ -2588,7 +2654,7 @@
         gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, BLOOM_FS_HEAD + hslFragmentSource()));
         gl.bindAttribLocation(prog, 0, 'p');
         gl.linkProgram(prog);
-        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('hsl link: ' + gl.getProgramInfoLog(prog));
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('hsl link: ' + gl.getProgramInfoLog(p));
         const uTex = gl.getUniformLocation(prog, 'tex');
         const uTune = gl.getUniformLocation(prog, 'uTune');
         const uA = [];
@@ -2598,26 +2664,10 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 
-        const R = { frameTex: null, w: 0, h: 0 };
-        function release() { if (R.frameTex) gl.deleteTexture(R.frameTex); R.frameTex = null; }
-        function ensure(w, h) {
-            if (R.w === w && R.h === h && R.frameTex) return;
-            release();
-            R.w = w; R.h = h;
-            const tex = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, frameFormat, w, h, 0, frameFormat, gl.UNSIGNED_BYTE, null);
-            R.frameTex = tex;
-        }
-
-        R.render = function (vals, customTuning) {
+        const R = {};
+        R.render = function (vals, customTuning, srcTex, dstFbo) {
             const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
-            if (!dw || !dh) return;
-            ensure(dw, dh);
+            if (!dw || !dh || !srcTex) return;
             const T = customTuning ? { ...HSL_TUNING, ...customTuning } : HSL_TUNING;
 
             gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
@@ -2625,63 +2675,55 @@
             gl.enableVertexAttribArray(0);
             gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-            // grab the frame glfx has just drawn, then redraw it through the HSL shader
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, R.frameTex);
-            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
-
+            gl.bindTexture(gl.TEXTURE_2D, srcTex);
             gl.useProgram(prog);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo || null);
             gl.viewport(0, 0, dw, dh);
             gl.uniform1i(uTex, 0);
             gl.uniform4f(uTune, T.hueRange / 360, T.satBoost, T.lightAmt, T.chromaKnee);
             for (let i = 0; i < n; i++) gl.uniform3f(uA[i], vals[i * 3], vals[i * 3 + 1], vals[i * 3 + 2]);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-            // leave GL the way glfx expects it
             gl.bindTexture(gl.TEXTURE_2D, null);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, dw, dh);
         };
-        R.dispose = function () { release(); gl.deleteProgram(prog); gl.deleteBuffer(quad); };
+        R.dispose = function () { gl.deleteProgram(prog); gl.deleteBuffer(quad); };
         return R;
     }
 
-    function applyHsl(canvas, vals, customTuning) {
+    function applyHsl(canvas, vals, customTuning, srcTex, dstFbo) {
         let r = canvas._hslRenderer;
         if (r === undefined) {
             try { r = createHslRenderer(canvas); } catch (e) { console.warn('HSL unavailable:', e); r = null; }
             canvas._hslRenderer = r;
         }
         if (!r) return;
-        try { r.render(vals, customTuning); } catch (e) { console.warn('HSL failed:', e); }
-        // the preview canvas keeps its GPU buffers; one-off export canvases free them right away
-        if (canvas !== glCanvas) { try { r.dispose(); } catch (e) {} canvas._hslRenderer = null; }
+        try {
+            if (srcTex) r.render(vals, customTuning, srcTex, dstFbo);
+            else runStandalonePass(canvas, (s, d) => r.render(vals, customTuning, s, d));
+        } catch (e) { console.warn('HSL failed:', e); }
     }
-    
+
     // ===================== Вспышка (Flash) — GPU post-pass =====================
-    // Imitates a direct on-camera flash on a photo taken without one. Same trick as HSL / Bloom (runs on glfx's own
-    // WebGL context right after update()):
-    //   1) gray-world pass: the mean colour of the frame is measured into a 1x1 target (warm room light → neutral)
-    //   2) flash pass (in linear light): ambient light is dimmed, a close-range flash falloff (inverse-square-like hotspot)
-    //      is added, highlights get a soft shoulder, then a contrast S-curve gives the hard "flash" look
     const FLASH_TUNING = {
-        cast: 0.5,                      // how much of the colour cast is removed at full Сила
-        castMin: 0.6, castMax: 1.5,      // limits of the per-channel correction
-        ambient: 0.4,                   // ambient light lost at full Сила
-        gain: 1.4,                      // flash power at the hotspot at full Сила
-        centerX: 0.5, centerY: 0.55,     // hotspot position (0…1, y from the bottom)
-        falloff: 2,                    // hotspot tightness (bigger = tighter)
-        shoulder: 0.42, white: 2.12,       // highlight roll-off amount / white point
-        contrast: 0.38,                  // S-curve amount
-        bgDark: 0, glow: 0,              // two-mask flash: background darkening / skin glow on the subject (0 = old behaviour)
-        subjRX: 0.3, subjRY: 0.45,       // subject ellipse radii (image-height units)
-        depthB: 0.22,                    // inverse-square falloff: "room depth" (smaller = steeper falloff, 0.1 … 0.5)
-        shadow: 0.4,                     // flash shadow cast on surfaces behind the subject (0 = off)
-        axis: 0.7                        // 0 = flash cone follows the subject, 1 = sits on the lens axis (frame centre)
+        cast: 0.5,
+        castMin: 0.6, castMax: 1.5,
+        ambient: 0.4,
+        gain: 1.4,
+        centerX: 0.5, centerY: 0.55,
+        falloff: 2,
+        shoulder: 0.42, white: 2.12,
+        contrast: 0.38,
+        bgDark: 0, glow: 0,
+        subjRX: 0.3, subjRY: 0.45,
+        depthB: 0.22,
+        shadow: 0.4,
+        axis: 0.7
     };
-    const FLASH_UI_MAX = 25;   // slider shows 0.0 … 12.0; settings store 0…1
-    const FLASH_BASE_UNIT = 12; // 12.0 = 1.0x baseline (keeps existing presets identical; 25.0 = 2.08x stronger)
+    const FLASH_UI_MAX = 25;
+    const FLASH_BASE_UNIT = 12;
 
     const FLASH_FS_MEAN = `
         uniform sampler2D tex;
@@ -2696,12 +2738,12 @@
         }`;
     const FLASH_FS_MAIN = `
         uniform sampler2D tex; uniform sampler2D mean; uniform float k; uniform float aspect;
-        uniform vec4 uTune1; // x: cast, y: ambient, z: gain, w: falloff^2
-        uniform vec4 uTune2; // x: centerX, y: centerY, z: shoulder, w: white^2
+        uniform vec4 uTune1;
+        uniform vec4 uTune2;
         uniform float uContrast;
-        uniform vec4 uTune3; // x: background darkening, y: subject glow, z/w: subject radii
-        uniform vec4 uDepth; // x: room depth B, y: flash-shadow strength, z: lens-axis mix
-        uniform sampler2D uSeg; uniform float uSegOn; // matte: R person · G depth rel. to the person (/1.5) · A first plan (uSegOn = 0 → ellipse)
+        uniform vec4 uTune3;
+        uniform vec4 uDepth;
+        uniform sampler2D uSeg; uniform float uSegOn;
         void main(){
             vec3 c = texture2D(tex, uv).rgb;
             vec3 m = max(texture2D(mean, vec2(0.5)).rgb, vec3(0.02));
@@ -2709,50 +2751,41 @@
             float kk = min(k, 1.25);
             float segF = uSegOn > 0.5 ? 1.0 : 0.0;
 
-            // ---- where does the flash land? (worked out first, so the colour correction can follow it) ----
-            // 3) the flash cone sits on the lens axis (frame centre), not on the subject; with the ellipse fallback it stays on the subject
             vec2 axisC = mix(uTune2.xy, vec2(0.5), uDepth.z * segF);
             vec2 d2 = (uv - axisC) * vec2(aspect, 1.0);
             float hot = 1.0 / (1.0 + dot(d2, d2) * uTune1.w);
             vec4 sg = segF > 0.5 ? texture2D(uSeg, uv) : vec4(vec3(1.0 - smoothstep(0.35, 1.05, length(d2 / uTune3.zw))), 0.0);
             float subj = sg.r;
-            // 1) real inverse-square falloff from the depth map: light ~ 1 / z^2, z relative to the person (s = 1 -> same depth as the person)
             float s = clamp(sg.g * 1.5, 0.0, 1.5);
             float zr = (1.0 + uDepth.x) / (s + uDepth.x);
             float lightD = clamp(1.0 / (zr * zr), 0.0, 1.3);
-            float cover = mix(0.4, 1.0, hot);                           // lens coverage: gentle falloff toward the corners
-            // 4) flash shadow: the silhouette shifted down-right, further for surfaces further behind the subject; those pixels get no flash
+            float cover = mix(0.4, 1.0, hot);
             float gap = clamp(1.0 - s, 0.0, 1.0);
             vec2 sOff = vec2(0.02 / aspect, -0.045) * gap;
             float shd = texture2D(uSeg, uv - sOff).r * (1.0 - subj) * segF;
             float light = segF > 0.5 ? lightD * mix(0.7, 1.0, subj) * cover * (1.0 - uDepth.y * shd) : hot;
-            float fpOnly = segF > 0.5 ? min(lightD, 1.0) * (1.0 - subj) : 0.0;   // lit surfaces that are not the person: spared from the ambient drop
-            float fpv = segF > 0.5 ? smoothstep(0.0, 0.6, lightD) : 0.0;         // "near the flash": the background darkens by distance, not by mask
+            float fpOnly = segF > 0.5 ? min(lightD, 1.0) * (1.0 - subj) : 0.0;
+            float fpv = segF > 0.5 ? smoothstep(0.0, 0.6, lightD) : 0.0;
 
-            // 2) take the room-light colour cast out, mostly where the flash lands (the subject turns neutral, the far background keeps its ambient colour)
             vec3 sc = clamp(vec3(gray) / m, vec3(${FLASH_TUNING.castMin.toFixed(3)}), vec3(${FLASH_TUNING.castMax.toFixed(3)}));
             float castK = min(k, 1.35);
             float fl = segF > 0.5 ? mix(0.3, 1.0, clamp(light, 0.0, 1.0)) : 1.0;
             c = clamp(c * (1.0 + (sc - 1.0) * uTune1.x * castK * fl), 0.0, 1.0);
 
-            // 3) flash lighting in linear light
             c = pow(c, vec3(2.2));
-            // Smoothly cap ambient darkening so dragging past 12->25 boosts flash glare instead of just blacking out the photo
             float amb = min(uTune1.y * min(k, 1.25), 0.72);
             c *= (1.0 - amb * (1.0 - fpOnly * 0.7)) + uTune1.z * k * light;
-            c *= 1.0 - uTune3.x * kk * (1.0 - max(subj, fpv * 0.85));  // background darkens; what is near the flash hardly
-            c *= 1.0 + 0.15 * fpOnly * min(k, 1.0);                    // lit surfaces next to the person: +15% brighter (scales with the flash strength)
-            c *= 1.0 + uTune3.y * kk * subj * 0.6;   // subject: direct flash lift
+            c *= 1.0 - uTune3.x * kk * (1.0 - max(subj, fpv * 0.85));
+            c *= 1.0 + 0.15 * fpOnly * min(k, 1.0);
+            c *= 1.0 + uTune3.y * kk * subj * 0.6;
             float lm = dot(c, vec3(0.2126, 0.7152, 0.0722));
-            vec3 cc = clamp(c, 0.0, 1.0);                               // (unclamped, c > 1 made this term negative → the bright shirt flipped to cyan)
+            vec3 cc = clamp(c, 0.0, 1.0);
             c += uTune3.y * kk * subj * (cc * (1.0 - cc) * 0.9 + vec3(0.06, 0.035, 0.02) * lm);
 
-            // soft shoulder so bright surfaces stay glossy without flat clipping
             vec3 shd2 = c * (1.0 + c / uTune2.w) / (1.0 + c) * 1.08;
             c = mix(c, shd2, min(uTune2.z * k, 0.75));
             c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
 
-            // 4) hard-light contrast
             c = mix(c, c * c * (3.0 - 2.0 * c), min(uContrast * k, 0.75));
             gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
         }`;
@@ -2760,8 +2793,6 @@
     function createFlashRenderer(canvas) {
         const gl = canvas._ && canvas._.gl;
         if (!gl) return null;
-        const attrs = gl.getContextAttributes();
-        const frameFormat = (attrs && attrs.alpha === false) ? gl.RGB : gl.RGBA;
 
         function compile(type, srcText) {
             const sh = gl.createShader(type);
@@ -2788,35 +2819,24 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 
-        function makeTexture(w, h, format) {
-            const tex = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, gl.UNSIGNED_BYTE, null);
-            return tex;
-        }
-        const meanTex = makeTexture(1, 1, gl.RGBA);
+        const meanTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, meanTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         const meanFbo = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, meanFbo);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, meanTex, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-        const R = { frameTex: null, w: 0, h: 0 };
-        function release() { if (R.frameTex) gl.deleteTexture(R.frameTex); R.frameTex = null; }
-        function ensure(w, h) {
-            if (R.w === w && R.h === h && R.frameTex) return;
-            release();
-            R.w = w; R.h = h;
-            R.frameTex = makeTexture(w, h, frameFormat);
-        }
+        const R = {};
         function bindTex(unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
 
-        R.render = function (strength, customTuning) {
+        R.render = function (strength, customTuning, srcTex, dstFbo) {
             const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
-            if (!dw || !dh) return;
-            ensure(dw, dh);
+            if (!dw || !dh || !srcTex) return;
             const T = customTuning ? { ...FLASH_TUNING, ...customTuning } : FLASH_TUNING;
 
             gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
@@ -2824,39 +2844,33 @@
             gl.enableVertexAttribArray(0);
             gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-            // grab the frame glfx has just drawn
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            bindTex(0, R.frameTex);
-            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
-
-            // 1) mean colour of the frame → 1x1 target
+            bindTex(0, srcTex);
             gl.useProgram(progMean.p);
             gl.bindFramebuffer(gl.FRAMEBUFFER, meanFbo);
             gl.viewport(0, 0, 1, 1);
             gl.uniform1i(progMean.u.tex, 0);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-            // 2) flash look
+            bindTex(0, srcTex);
             bindTex(1, meanTex);
             gl.useProgram(progMain.p);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo || null);
             gl.viewport(0, 0, dw, dh);
             gl.uniform1i(progMain.u.tex, 0);
             gl.uniform1i(progMain.u.mean, 1);
             gl.uniform1f(progMain.u.k, strength);
             gl.uniform1f(progMain.u.aspect, dw / dh);
-            const cf = T.conf == null ? 1 : Math.max(0, Math.min(1, T.conf));      // subject confidence fades the whole flash look in
+            const cf = T.conf == null ? 1 : Math.max(0, Math.min(1, T.conf));
             gl.uniform4f(progMain.u.uTune1, T.cast, T.ambient * cf, T.gain * cf, T.falloff * T.falloff);
             gl.uniform4f(progMain.u.uTune2, T.centerX, T.centerY, T.shoulder, T.white * T.white);
             gl.uniform4f(progMain.u.uTune3, (T.bgDark || 0) * cf, (T.glow || 0) * cf, Math.max(T.subjRX || 0.3, 0.05), Math.max(T.subjRY || 0.45, 0.05));
             gl.uniform4f(progMain.u.uDepth, T.depthB, T.shadow, T.axis, 0);
             gl.uniform1f(progMain.u.uContrast, T.contrast);
-            { const M = window.subjMask, on = !!(T.seg && M && !T.noSubj);      // real person matte instead of the ellipse
+            { const M = window.subjMask, on = !!(T.seg && M && !T.noSubj);
               if (on) { if (!R.segTex) R.segTex = gl.createTexture(); bindTex(2, R.segTex); if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; } gl.uniform1i(progMain.u.uSeg, 2); }
               gl.uniform1f(progMain.u.uSegOn, on ? 1 : 0); }
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-            // leave GL the way glfx expects it
             bindTex(2, null);
             bindTex(1, null);
             bindTex(0, null);
@@ -2864,7 +2878,6 @@
             gl.viewport(0, 0, dw, dh);
         };
         R.dispose = function () {
-            release();
             if (R.segTex) gl.deleteTexture(R.segTex);
             gl.deleteTexture(meanTex); gl.deleteFramebuffer(meanFbo);
             gl.deleteProgram(progMean.p); gl.deleteProgram(progMain.p); gl.deleteBuffer(quad);
@@ -2872,20 +2885,20 @@
         return R;
     }
 
-    function applyFlash(canvas, strength, customTuning) {
+    function applyFlash(canvas, strength, customTuning, srcTex, dstFbo) {
         let r = canvas._flashRenderer;
         if (r === undefined) {
             try { r = createFlashRenderer(canvas); } catch (e) { console.warn('Flash unavailable:', e); r = null; }
             canvas._flashRenderer = r;
         }
         if (!r) return;
-        try { r.render(strength, customTuning); } catch (e) { console.warn('Flash failed:', e); }
-        // the preview canvas keeps its GPU buffers; one-off export canvases free them right away
-        if (canvas !== glCanvas) { try { r.dispose(); } catch (e) {} canvas._flashRenderer = null; }
+        try {
+            if (srcTex) r.render(strength, customTuning, srcTex, dstFbo);
+            else runStandalonePass(canvas, (s, d) => r.render(strength, customTuning, s, d));
+        } catch (e) { console.warn('Flash failed:', e); }
     }
 
     // ===================== Базовые тональные инструменты =====================
-    // Выдержка, Яркость, Светлые участки, Темные участки, Белые, Чёрные, Дымка – один общий проход curves()
     const TONE_KEYS = ['exposure', 'luminance', 'lights', 'darks', 'whites', 'blacks', 'dehaze'];
 
     function toneSettings(base, add) {
@@ -2897,8 +2910,8 @@
     function toneCurvePoints(t) {
         const clamp01 = v => Math.max(0, Math.min(1, v));
         const sstep = x => x * x * (3 - 2 * x);
-        const gain = Math.pow(2, t.exposure * 1.5);      // Выдержка: ±1.5 EV
-        const gamma = Math.pow(2, -t.luminance * 1.2);   // Яркость: гамма (чёрное и белое остаются на месте)
+        const gain = Math.pow(2, t.exposure * 1.5);
+        const gamma = Math.pow(2, -t.luminance * 1.2);
         const pts = [];
         const N = 16;
         for (let i = 0; i <= N; i++) {
@@ -2906,13 +2919,10 @@
             let y = x;
             if (t.exposure !== 0) y = clamp01(Math.pow(Math.pow(y, 2.2) * gain, 1 / 2.2));
             if (t.luminance !== 0) y = Math.pow(y, gamma);
-            // Светлые / Темные участки – мягкие «колокола» с пиками около 0.67 и 0.33, края не трогают
             y = clamp01(y + t.darks * 0.20 * 6.75 * y * (1 - y) * (1 - y));
             y = clamp01(y + t.lights * 0.20 * 6.75 * y * y * (1 - y));
-            // Белые / Чёрные – сдвиг крайних точек
             y = clamp01(y + t.whites * 0.22 * y * y * y);
             y = clamp01(y + t.blacks * 0.16 * Math.pow(1 - y, 3));
-            // Дымка: + контраст и чуть темнее, − матовая дымка
             if (t.dehaze !== 0) y = clamp01(y + t.dehaze * ((sstep(y) - y) - 0.32 * y * (1 - y)));
             pts.push([x, y]);
         }
@@ -2920,9 +2930,9 @@
     }
 
     function applyFiltersToCanvas(targetCanvas, texture, settingsToApply, baseSettings) {
-        { const ft = baseSettings.flashTuning;      // flash looks that pull exposure down: ease it where no subject carries the flash (render-side only)
+        { const ft = baseSettings.flashTuning;
           if (ft && ft.nsExp) baseSettings = { ...baseSettings, exposure: (baseSettings.exposure || 0) + ft.nsExp * (1 - (ft.conf == null ? 1 : ft.conf)) }; }
-        // Базовые настройки
+
         const b = Math.max(-1, Math.min(1, baseSettings.brightness + settingsToApply.brightness));
         const c = Math.max(-1, Math.min(1, baseSettings.contrast + settingsToApply.contrast));
         const hue = Math.max(-1, Math.min(1, baseSettings.hue + settingsToApply.hue));
@@ -2934,8 +2944,7 @@
         const noise = Math.max(0, Math.min(1, baseSettings.noise + settingsToApply.noise));
         const blur = Math.max(0, Math.min(1, baseSettings.blur + settingsToApply.blur));
         const denoiseVal = Math.max(0, Math.min(1, baseSettings.denoise + settingsToApply.denoise));
-        
-        // Новые инструменты
+
         const temp = Math.max(-1, Math.min(1, baseSettings.temperature + settingsToApply.temperature));
         const tnt = Math.max(-1, Math.min(1, baseSettings.tint + settingsToApply.tint));
         const hl = Math.max(-1, Math.min(1, baseSettings.highlights + settingsToApply.highlights));
@@ -2945,13 +2954,13 @@
         const maxFlash = FLASH_UI_MAX / FLASH_BASE_UNIT;
         const baseFlash = Math.max(0, Math.min(maxFlash, baseSettings.flashStrength || 0));
         const userFlash = Math.max(0, Math.min(maxFlash, settingsToApply.flashStrength || 0));
-        const toolTune = window.subjectAim ? window.subjectAim.toolTuning() : null;      // Flash tool: person matte + darker background
-        
-        const colorCurves = baseSettings.curves;
+        // Ленивый вызов нейросетей: глубина и сегментация не стартуют, пока реально не активна вспышка
+        const needToolTune = userFlash > 0 || (!baseSettings.flashTuning && baseFlash > 0);
+        const toolTune = (needToolTune && window.subjectAim) ? window.subjectAim.toolTuning() : null;
 
+        const colorCurves = baseSettings.curves;
         targetCanvas.draw(texture);
 
-        // 0. Баланс белого (Температура: синий↔жёлтый, Оттенок: зелёный↔пурпурный)
         const wbT = Math.max(-1, Math.min(1, (baseSettings.wbTemp || 0) + (settingsToApply.wbTemp || 0)));
         const wbN = Math.max(-1, Math.min(1, (baseSettings.wbTint || 0) + (settingsToApply.wbTint || 0)));
         if (wbT !== 0 || wbN !== 0) {
@@ -2964,52 +2973,37 @@
             );
         }
 
-        // 1. Предварительная очистка (если задана)
         if (denoiseVal > 0) targetCanvas.denoise(denoiseVal * 50);
         if (blur > 0) targetCanvas.triangleBlur(blur * 30);
+        if (colorCurves) targetCanvas.curves(colorCurves.red, colorCurves.green, colorCurves.blue);
 
-        // 2. Применяем кривые из самого пресета
-        if (colorCurves) {
-            targetCanvas.curves(colorCurves.red, colorCurves.green, colorCurves.blue);
-        }
-
-        // 3. Динамические кривые для новых инструментов (Свет, Тени, Фейд, Температура, Оттенок)
         if (temp !== 0 || tnt !== 0 || hl !== 0 || sh !== 0 || fd > 0) {
-            // Создаем нейтральную 5-точечную кривую: [0:Черный, 0.25:Тени, 0.5:Средние, 0.75:Свет, 1:Белый]
             let r = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
             let g = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
-            let b = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
+            let bC = [[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]];
 
-            // Фейд (поднимаем точку черного, делая тени матовыми)
             const fadeOffset = fd * 0.4;
-            r[0][1] = fadeOffset; g[0][1] = fadeOffset; b[0][1] = fadeOffset;
+            r[0][1] = fadeOffset; g[0][1] = fadeOffset; bC[0][1] = fadeOffset;
 
-            // Тени (тянем точку 0.25)
             const shadowOffset = sh * 0.2;
-            r[1][1] += shadowOffset; g[1][1] += shadowOffset; b[1][1] += shadowOffset;
+            r[1][1] += shadowOffset; g[1][1] += shadowOffset; bC[1][1] += shadowOffset;
 
-            // Свет (тянем точку 0.75)
             const highOffset = hl * 0.2;
-            r[3][1] += highOffset; g[3][1] += highOffset; b[3][1] += highOffset;
+            r[3][1] += highOffset; g[3][1] += highOffset; bC[3][1] += highOffset;
 
-            // Температура (Теплый = +Красный, -Синий. Холодный = наоборот)
             const tempOffset = temp * 0.15;
             r[2][1] += tempOffset; r[3][1] += tempOffset * 0.5; r[1][1] += tempOffset * 0.5;
-            b[2][1] -= tempOffset; b[3][1] -= tempOffset * 0.5; b[1][1] -= tempOffset * 0.5;
+            bC[2][1] -= tempOffset; bC[3][1] -= tempOffset * 0.5; bC[1][1] -= tempOffset * 0.5;
 
-            // Оттенок (Маджента = +Красный/Синий, -Зеленый)
             const tintOffset = tnt * 0.15;
             g[2][1] -= tintOffset; g[3][1] -= tintOffset * 0.5; g[1][1] -= tintOffset * 0.5;
-            r[2][1] += tintOffset * 0.5; b[2][1] += tintOffset * 0.5;
+            r[2][1] += tintOffset * 0.5; bC[2][1] += tintOffset * 0.5;
 
-            // Лимитируем значения чтобы кривая не сломала WebGL (от 0 до 1)
             const clamp = v => Math.max(0, Math.min(1, v));
-            [r, g, b].forEach(curve => { curve.forEach(pt => pt[1] = clamp(pt[1])); });
-
-            targetCanvas.curves(r, g, b);
+            [r, g, bC].forEach(curve => { curve.forEach(pt => pt[1] = clamp(pt[1])); });
+            targetCanvas.curves(r, g, bC);
         }
 
-        // 3.1 Выдержка, Яркость, Светлые/Темные участки, Белые, Чёрные, Дымка
         const tone = toneSettings(baseSettings, settingsToApply);
         if (TONE_KEYS.some(k => tone[k] !== 0)) {
             const tp = toneCurvePoints(tone);
@@ -3017,7 +3011,6 @@
             if (tone.dehaze !== 0) targetCanvas.hueSaturation(0, tone.dehaze * 0.3);
         }
 
-        // 3.2 Дуотон (только у пресетов с полем duotone): всё фото в одном цвете, от тёмного тона к светлому
         const duo = baseSettings.duotone;
         if (duo) {
             targetCanvas.hueSaturation(0, -(duo.mix === undefined ? 1 : duo.mix));
@@ -3025,58 +3018,65 @@
             targetCanvas.curves(duoCh(0), duoCh(1), duoCh(2));
         }
 
-        // 4. Базовая цветокоррекция
         targetCanvas.brightnessContrast(b, c).hueSaturation(hue, sat).vibrance(vib);
-            
-        // 5. Стилизация и детализация
         if (sepia > 0) targetCanvas.sepia(sepia);
-        
-        // Четкость (Clarity) — используем Unsharp Mask с широким радиусом для микроконтраста
         if (clar > 0) targetCanvas.unsharpMask(20, clar * 2.5);
 
-        // Текстура: + мелкая детализация, − сглаживание
         const tex = Math.max(-1, Math.min(1, (baseSettings.texture || 0) + (settingsToApply.texture || 0)));
         if (tex > 0) targetCanvas.unsharpMask(6, tex * 2);
         else if (tex < 0) targetCanvas.triangleBlur(-tex * 4);
-        
-        // Обычная резкость (Unsharp) — узкий радиус для контуров
+
         if (sharp > 0) targetCanvas.unsharpMask(sharp * 5, 2);
-        
         if (noise > 0) targetCanvas.noise(noise * 0.3);
         if (vig > 0) targetCanvas.vignette(0.5, 0.5 - (vig * 0.3));
 
-        targetCanvas.update();
+        // Собираем все активные пост-эффекты в единую цепочку Ping-Pong FBO без copyTexSubImage2D
+        const passes = [];
         const hslVals = hslCollect(baseSettings, settingsToApply);
-        if (hslVals) applyHsl(targetCanvas, hslVals, baseSettings.hslTuning);
-        // flash: person (full light) · first plan (part of it) · background (darker). Preset flash and the Flash tool share one subject-aware look.
+        if (hslVals) passes.push((src, dst) => applyHsl(targetCanvas, hslVals, baseSettings.hslTuning, src, dst));
+
         if (baseSettings.flashTuning && baseFlash > 0) {
-            if (!baseSettings.flashTuning.noSubj) applyFlash(targetCanvas, baseFlash, baseSettings.flashTuning);     // nobody found → the preset flash stays off (no oval)
-            if (userFlash > 0) applyFlash(targetCanvas, userFlash, toolTune);
+            if (!baseSettings.flashTuning.noSubj) passes.push((src, dst) => applyFlash(targetCanvas, baseFlash, baseSettings.flashTuning, src, dst));
+            if (userFlash > 0) passes.push((src, dst) => applyFlash(targetCanvas, userFlash, toolTune, src, dst));
         } else if (baseFlash + userFlash > 0) {
-            applyFlash(targetCanvas, Math.min(maxFlash, baseFlash + userFlash), toolTune);
+            passes.push((src, dst) => applyFlash(targetCanvas, Math.min(maxFlash, baseFlash + userFlash), toolTune, src, dst));
         }
+
         const halStrength = Math.max(0, Math.min(1, (baseSettings.halationStrength || 0) + (settingsToApply.halationStrength || 0)));
         if (halStrength > 0) {
             const halSize = Math.max(0, Math.min(1, (baseSettings.halationSize || 0) + (settingsToApply.halationSize || 0)));
             const halRange = Math.max(0, Math.min(1, (baseSettings.halationRange || 0) + (settingsToApply.halationRange || 0)));
             const halHue = Math.max(-1, Math.min(1, (baseSettings.halationHue || 0) + (settingsToApply.halationHue || 0)));
-            applyHalation(targetCanvas, halStrength, halSize, halRange, halHue);
+            passes.push((src, dst) => applyHalation(targetCanvas, halStrength, halSize, halRange, halHue, src, dst));
         }
+
         const bloomStrength = Math.max(0, Math.min(1, (baseSettings.bloomStrength || 0) + (settingsToApply.bloomStrength || 0)));
         if (bloomStrength > 0) {
             const bloomSize = Math.max(0, Math.min(1, (baseSettings.bloomSize || 0) + (settingsToApply.bloomSize || 0)));
             const bloomRange = Math.max(0, Math.min(1, (baseSettings.bloomRange || 0) + (settingsToApply.bloomRange || 0)));
-            applyBloom(targetCanvas, bloomStrength, bloomSize, bloomRange);
+            passes.push((src, dst) => applyBloom(targetCanvas, bloomStrength, bloomSize, bloomRange, src, dst));
         }
+
+        if (typeof fxActive === 'function' && fxActive()) {
+            passes.push((src, dst) => fxPost(targetCanvas, src, dst));
+        }
+
+        runPostChain(targetCanvas, passes);
     }
 
-    function updatePhotoFilter() {
+    let _filterRaf = 0;
+    function updatePhotoFilterNow() {
+        if (_filterRaf) { cancelAnimationFrame(_filterRaf); _filterRaf = 0; }
         if (!fxTexture) return;
         if (isHolding) {
             glCanvas.draw(fxTexture).update();
             return;
         }
         applyFiltersToCanvas(glCanvas, fxTexture, currentSettings, presetSettings);
+    }
+    function updatePhotoFilter() {
+        if (!fxTexture || _filterRaf) return;
+        _filterRaf = requestAnimationFrame(updatePhotoFilterNow);
     }
 
     window.applyPreset = function(id) {
@@ -3611,146 +3611,154 @@
     }
 
     document.getElementById('btn-cancel-crop').onclick = closeCropper;
+    // Управление временными blob-ссылками без утечек памяти и тяжёлых Base64-строк
+    let originalImage = new Image();
+    let uploadedOriginalSrc = null;
+    let croppedOriginalUrl = null;
+    let previewBlobUrl = null;
+    let _imgSession = 0;
+
+    function revokeUrl(u) { if (u && u.startsWith('blob:')) { try { URL.revokeObjectURL(u); } catch (e) {} } }
+    function setPreviewBlob(blob, onReady) {
+        const session = _imgSession;
+        const nextUrl = URL.createObjectURL(blob);
+        const prevUrl = previewBlobUrl;
+        previewBlobUrl = nextUrl;
+        previewImg.onload = function () {
+            if (session !== _imgSession) return;
+            revokeUrl(prevUrl);
+            if (fxTexture) fxTexture.destroy();
+            fxTexture = glCanvas.texture(previewImg);
+            if (onReady) onReady();
+        };
+        previewImg.src = nextUrl;
+    }
+    function downscaleToBlob(imgOrCanvas, maxDim, quality, cb) {
+        let w = imgOrCanvas.naturalWidth || imgOrCanvas.width;
+        let h = imgOrCanvas.naturalHeight || imgOrCanvas.height;
+        if (w > maxDim || h > maxDim) {
+            const r = Math.min(maxDim / w, maxDim / h);
+            w = Math.max(1, Math.round(w * r));
+            h = Math.max(1, Math.round(h * r));
+        }
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(imgOrCanvas, 0, 0, w, h);
+        c.toBlob(blob => { c.width = c.height = 1; if (blob) cb(blob); }, 'image/jpeg', quality);
+    }
+
     document.getElementById('btn-reset-crop').onclick = () => {
         if (!cropperInstance) return;
-        // Если кроп уже был подтверждён – возвращаем исходное фото (до всех обрезок)
         if (uploadedOriginalSrc && originalImage.src !== uploadedOriginalSrc) {
-            const restoreImg = new Image();
-            restoreImg.onload = function() {
-                const maxPreviewDim = 1080;
-                let pw = restoreImg.width, ph = restoreImg.height;
-                if (pw > maxPreviewDim || ph > maxPreviewDim) {
-                    const ratio = Math.min(maxPreviewDim / pw, maxPreviewDim / ph);
-                    pw = Math.round(pw * ratio);
-                    ph = Math.round(ph * ratio);
-                }
-                const c = document.createElement('canvas');
-                c.width = pw; c.height = ph;
-                c.getContext('2d').drawImage(restoreImg, 0, 0, pw, ph);
-                const previewUrl = c.toDataURL('image/jpeg', 0.9);
-
-                originalImage.onload = function() {
-                    previewImg.onload = function() {
-                        if (fxTexture) fxTexture.destroy();
-                        fxTexture = glCanvas.texture(previewImg);
+            const session = _imgSession;
+            revokeUrl(croppedOriginalUrl);
+            croppedOriginalUrl = null;
+            originalImage.onload = function () {
+                if (session !== _imgSession) return;
+                downscaleToBlob(originalImage, 1080, 0.92, blob => {
+                    setPreviewBlob(blob, () => {
                         if (cropperInstance) cropperInstance.replace(previewImg.src);
-                    };
-                    previewImg.src = previewUrl;
-                };
-                originalImage.src = uploadedOriginalSrc;
+                    });
+                });
             };
-            restoreImg.src = uploadedOriginalSrc;
+            originalImage.src = uploadedOriginalSrc;
         } else {
             cropperInstance.reset();
         }
     };
 
     document.getElementById('btn-apply-crop').onclick = () => {
-        if (cropperInstance) {
-            const canvas = cropperInstance.getCroppedCanvas({
-                imageSmoothingEnabled: true,
-                imageSmoothingQuality: 'high',
-            });
-            
-            const croppedDataUrl = canvas.toDataURL('image/jpeg', 1.0);
-            
-            // Обновляем и оригинальное фото, и превью
-            originalImage.onload = function() {
-                previewImg.onload = function() {
-                    if (fxTexture) fxTexture.destroy();
-                    fxTexture = glCanvas.texture(previewImg);
-                    updatePhotoFilter();
-                    closeCropper();
+        if (!cropperInstance) return;
+        const session = _imgSession;
+        const canvas = cropperInstance.getCroppedCanvas({
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+        });
+        canvas.toBlob(fullBlob => {
+            if (!fullBlob || session !== _imgSession) { canvas.width = canvas.height = 1; return; }
+            downscaleToBlob(canvas, 1080, 0.92, prevBlob => {
+                canvas.width = canvas.height = 1;
+                if (session !== _imgSession) return;
+                revokeUrl(croppedOriginalUrl);
+                croppedOriginalUrl = URL.createObjectURL(fullBlob);
+                originalImage.onload = function () {
+                    if (session !== _imgSession) return;
+                    setPreviewBlob(prevBlob, () => {
+                        updatePhotoFilterNow();
+                        closeCropper();
+                    });
                 };
-                previewImg.src = croppedDataUrl;
-            };
-            originalImage.src = croppedDataUrl;
-        }
+                originalImage.src = croppedOriginalUrl;
+            });
+        }, 'image/jpeg', 0.98);
     };
 
-    // Переключение форматов (1:1, 16:9 и т.д.)
     document.querySelectorAll('.ratio-btn').forEach(btn => {
         btn.addEventListener('click', () => {
             document.querySelectorAll('.ratio-btn').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
             const ratio = parseFloat(btn.getAttribute('data-ratio'));
-            if (cropperInstance) {
-                cropperInstance.setAspectRatio(ratio);
-            }
+            if (cropperInstance) cropperInstance.setAspectRatio(ratio);
         });
     });
 
-    let originalImage = new Image(); 
-    let uploadedOriginalSrc = null; // исходное фото без обрезок – для СБРОС в кропе
     upload.addEventListener('change', (e) => {
         const file = e.target.files[0];
-        if (file) {
-            const reader = new FileReader();
-            reader.onload = (e) => {
-                originalImage.onload = function() {
-                    const maxPreviewDim = 1080;
-                    let pw = originalImage.width;
-                    let ph = originalImage.height;
-                    
-                    if (pw > maxPreviewDim || ph > maxPreviewDim) {
-                        const ratio = Math.min(maxPreviewDim / pw, maxPreviewDim / ph);
-                        pw = Math.round(pw * ratio);
-                        ph = Math.round(ph * ratio);
-                    }
-                    
-                    const downscaleCanvas = document.createElement('canvas');
-                    downscaleCanvas.width = pw;
-                    downscaleCanvas.height = ph;
-                    downscaleCanvas.getContext('2d').drawImage(originalImage, 0, 0, pw, ph);
-                    
-                    previewImg.onload = function() {
-                        if (fxTexture) fxTexture.destroy();
-                        fxTexture = glCanvas.texture(previewImg);
-                        glCanvas.style.display = 'block';
-                        placeholder.classList.add('hidden');
-                        updatePhotoFilter();
-                    };
-                    previewImg.src = downscaleCanvas.toDataURL('image/jpeg', 0.9);
-                };
-                uploadedOriginalSrc = e.target.result;
-                originalImage.src = e.target.result;
-            }
-            reader.readAsDataURL(file);
-        }
+        if (!file) return;
+        const session = ++_imgSession;
+        revokeUrl(uploadedOriginalSrc);
+        revokeUrl(croppedOriginalUrl);
+        croppedOriginalUrl = null;
+        uploadedOriginalSrc = URL.createObjectURL(file);
+
+        originalImage.onload = function () {
+            if (session !== _imgSession) return;
+            downscaleToBlob(originalImage, 1080, 0.92, blob => {
+                setPreviewBlob(blob, () => {
+                    glCanvas.style.display = 'block';
+                    placeholder.classList.add('hidden');
+                    updatePhotoFilterNow();
+                });
+            });
+        };
+        originalImage.src = uploadedOriginalSrc;
     });
 
-    container.addEventListener('pointerdown', () => { if(fxTexture && !isDBActive) { isHolding = true; updatePhotoFilter(); } });
-    container.addEventListener('pointerup', () => { if (isDBActive) return; isHolding = false; updatePhotoFilter(); });
-    container.addEventListener('pointerleave', () => { if (isDBActive) return; isHolding = false; updatePhotoFilter(); });
     container.addEventListener('contextmenu', e => e.preventDefault());
-    // Запасной вариант: жесты внутри фото-области (кисть, кроп) не уходят в Telegram
     container.addEventListener('touchmove', e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
 
     function resetEditor() {
-        if (fxTexture) {
-            fxTexture.destroy();
-            fxTexture = null;
-        }
-        previewImg.src = '';
-        originalImage.src = '';
+        _imgSession++;
+        if (_filterRaf) { cancelAnimationFrame(_filterRaf); _filterRaf = 0; }
+        if (fxTexture) { fxTexture.destroy(); fxTexture = null; }
+        releaseCanvasGpuTemp(glCanvas, false);
+        window.subjMask = null;
+
+        previewImg.onload = null;
+        originalImage.onload = null;
+        previewImg.removeAttribute('src');
+        originalImage.removeAttribute('src');
+        revokeUrl(uploadedOriginalSrc);
+        revokeUrl(croppedOriginalUrl);
+        revokeUrl(previewBlobUrl);
+        uploadedOriginalSrc = croppedOriginalUrl = previewBlobUrl = null;
+
         upload.value = '';
-        uploadedOriginalSrc = null;
         glCanvas.style.display = 'none';
         placeholder.classList.remove('hidden');
 
         currentSettings = { ...defaultSettings };
         presetSettings = { ...defaultSettings };
         activePresetId = 'none';
-        
+
         closeSlider();
         updateLockState();
-        
+
         navItems.forEach(n => n.classList.remove('active'));
         navItems[0].classList.add('active');
         renderPresets('presets');
     }
 
-    // Удаление загруженного фото, чтобы загрузить другое
     document.getElementById('btn-delete-photo').addEventListener('click', () => {
         if (!fxTexture) return;
         const msg = 'Удалить загруженное фото? Все изменения будут потеряны.';
@@ -3766,12 +3774,12 @@
 
     btnSave.addEventListener('click', () => {
         if (hasLockedActive) {
-            if(tg.showAlert) tg.showAlert("Для сохранения фото необходимо убрать Premium-эффекты или оплатить подписку.");
+            if (tg.showAlert) tg.showAlert("Для сохранения фото необходимо убрать Premium-эффекты или оплатить подписку.");
             else alert("Для сохранения фото необходимо убрать Premium-эффекты или оплатить подписку.");
             return;
         }
         if (!originalImage.src || !fxTexture || !glCanvas) {
-            if(tg.showAlert) tg.showAlert("Сначала загрузите фото!");
+            if (tg.showAlert) tg.showAlert("Сначала загрузите фото!");
             else alert("Сначала загрузите фото!");
             return;
         }
@@ -3779,11 +3787,10 @@
         let maxDim = 1080;
         if (exportMode === 'HDR') maxDim = 1920;
         if (exportMode === '2K') maxDim = 2560;
-        
-        let ow = originalImage.width;
-        let oh = originalImage.height;
-        let tw = ow, th = oh;
 
+        let ow = originalImage.naturalWidth || originalImage.width;
+        let oh = originalImage.naturalHeight || originalImage.height;
+        let tw = ow, th = oh;
         if (ow > maxDim || oh > maxDim) {
             const ratio = Math.min(maxDim / ow, maxDim / oh);
             tw = Math.round(ow * ratio);
@@ -3796,56 +3803,69 @@
         temp2dCanvas.getContext('2d').drawImage(originalImage, 0, 0, tw, th);
 
         let tempGlCanvas;
-        try { tempGlCanvas = fx.canvas(); } catch (e) { alert("Ошибка рендера высокого качества."); return; }
+        try { tempGlCanvas = fx.canvas(); } catch (e) { temp2dCanvas.width = temp2dCanvas.height = 1; alert("Ошибка рендера высокого качества."); return; }
         const tempTex = tempGlCanvas.texture(temp2dCanvas);
+        temp2dCanvas.width = temp2dCanvas.height = 1;
 
         applyFiltersToCanvas(tempGlCanvas, tempTex, currentSettings, presetSettings);
 
-        const exportCanvas = document.createElement('canvas');
+        const exportCanvas = document.getElementById('export-canvas');
         exportCanvas.width = tempGlCanvas.width;
         exportCanvas.height = tempGlCanvas.height;
         exportCanvas.getContext('2d').drawImage(tempGlCanvas, 0, 0);
 
+        // Сразу освобождаем всю видеопамять 2K-рендера и закрываем временный WebGL-контекст
+        tempTex.destroy();
+        releaseCanvasGpuTemp(tempGlCanvas, true);
+        try {
+            const lose = tempGlCanvas._ && tempGlCanvas._.gl && tempGlCanvas._.gl.getExtension('WEBGL_lose_context');
+            if (lose) lose.loseContext();
+        } catch (e) {}
+        tempGlCanvas.width = tempGlCanvas.height = 1;
+
         const exportMime = 'image/' + exportFmt;
         const exportExt = exportFmt === 'jpeg' ? 'jpg' : exportFmt;
         const quality = exportQ !== null ? exportQ : (exportMode === '2K' ? 1.0 : 0.95);
-        const dataUrl = exportFmt === 'png' ? exportCanvas.toDataURL('image/png') : exportCanvas.toDataURL(exportMime, quality);
         const fileName = `edited_photo_${exportMode}_${Date.now()}.${exportExt}`;
 
         const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
         const isTelegramMiniApp = Boolean(tg && tg.initData);
 
-        fetch(dataUrl)
-            .then(res => res.blob())
-            .then(async blob => {
-                const file = new File([blob], fileName, { type: exportMime });
-                tempTex.destroy();
+        exportCanvas.toBlob(async blob => {
+            exportCanvas.width = exportCanvas.height = 1;
+            if (!blob) return;
+            const file = new File([blob], fileName, { type: exportMime });
 
-                if (isMobile && navigator.canShare && navigator.canShare({ files: [file] })) {
-                    try {
-                        await navigator.share({ files: [file], title: 'Фото из редактора' });
-                        resetEditor();
-                        return;
-                    } catch (error) { if (error.name === 'AbortError') return; }
-                }
-
-                if (!isMobile && !isTelegramMiniApp) {
-                    const objectUrl = URL.createObjectURL(blob);
-                    const link = document.createElement('a');
-                    link.download = fileName; link.href = objectUrl;
-                    document.body.appendChild(link); link.click(); document.body.removeChild(link);
-                    URL.revokeObjectURL(objectUrl);
+            if (isMobile && navigator.canShare && navigator.canShare({ files: [file] })) {
+                try {
+                    await navigator.share({ files: [file], title: 'Фото из редактора' });
                     resetEditor();
                     return;
-                }
+                } catch (error) { if (error.name === 'AbortError') return; }
+            }
 
-                document.getElementById('export-preview').src = dataUrl;
+            if (!isMobile && !isTelegramMiniApp) {
+                const objectUrl = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.download = fileName; link.href = objectUrl;
+                document.body.appendChild(link); link.click(); document.body.removeChild(link);
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+                resetEditor();
+                return;
+            }
+
+            // DataURL создаётся только в редком запасном сценарии показа оверлея сохранения
+            const fr = new FileReader();
+            fr.onload = () => {
+                document.getElementById('export-preview').src = fr.result;
                 document.getElementById('save-hint-text').innerText = isMobile
                     ? "👆 Удерживайте фото, чтобы сохранить в галерею"
                     : "🖱 Нажмите правой кнопкой мыши по фото → «Сохранить картинку как...»";
                 document.getElementById('save-overlay').classList.add('active');
                 resetEditor();
-            });
+            };
+            fr.readAsDataURL(blob);
+        }, exportMime, exportFmt === 'png' ? undefined : quality);
     });
     renderPresets();
     // --- ОСВЕТЛЕНИЕ / ЗАТЕМНЕНИЕ и ТУМАН ---
@@ -3957,7 +3977,6 @@
         isDBActive = true;
     }
 
-    // Показать текущее состояние рабочего холста на экране (через все фильтры/пресеты)
     function dbRefresh() {
         if (!fxTexture) return;
         if (typeof fxTexture.loadContentsOf === 'function') {
@@ -3966,7 +3985,7 @@
             fxTexture.destroy();
             fxTexture = glCanvas.texture(dbPrevCanvas);
         }
-        updatePhotoFilter();
+        updatePhotoFilterNow();
     }
     function dbScheduleRefresh() {
         if (dbRaf) return;
@@ -3974,6 +3993,12 @@
     }
     function dbCancelRefresh() {
         if (dbRaf) { cancelAnimationFrame(dbRaf); dbRaf = 0; }
+    }
+
+    function dbShrinkWorkCanvases() {
+        dbCanvas.width = dbCanvas.height = 1;
+        dbPrevCanvas.width = dbPrevCanvas.height = 1;
+        if (typeof dbTmpA !== 'undefined') { dbTmpA.width = dbTmpA.height = 1; dbTmpB.width = dbTmpB.height = 1; }
     }
 
     function closeDodgeBurn(apply) {
@@ -3986,30 +4011,34 @@
         selectionPanel.classList.remove('hidden');
 
         if (apply && dbDirty) {
-            currentSettings[dbTool] = 1; // Фиксируем использование платной кисти
-            updateLockState();           // Обновляем статус водяного знака
-            // Сохраняем результат: и итоговое фото, и превью (чтобы обрезка и экспорт видели правки)
-            const fullUrl = dbCanvas.toDataURL('image/jpeg', 1.0);
-            const prevUrl = dbPrevCanvas.toDataURL('image/jpeg', 0.95);
-            dbRefresh(); // на экране остаётся результат, пока грузятся новые картинки
-            originalImage.onload = null;
-            originalImage.src = fullUrl;
-            previewImg.onload = function() {
-                if (fxTexture) fxTexture.destroy();
-                fxTexture = glCanvas.texture(previewImg);
-                updatePhotoFilter();
-            };
-            previewImg.src = prevUrl;
+            const session = _imgSession;
+            currentSettings[dbTool] = 1;
+            updateLockState();
+            dbRefresh();
+
+            dbCanvas.toBlob(fullBlob => {
+                dbCanvas.width = dbCanvas.height = 1;
+                if (!fullBlob || session !== _imgSession) return;
+                revokeUrl(croppedOriginalUrl);
+                croppedOriginalUrl = URL.createObjectURL(fullBlob);
+                originalImage.onload = null;
+                originalImage.src = croppedOriginalUrl;
+            }, 'image/jpeg', 0.98);
+
+            dbPrevCanvas.toBlob(prevBlob => {
+                dbPrevCanvas.width = dbPrevCanvas.height = 1;
+                if (typeof dbTmpA !== 'undefined') { dbTmpA.width = dbTmpA.height = 1; dbTmpB.width = dbTmpB.height = 1; }
+                if (!prevBlob || session !== _imgSession) return;
+                setPreviewBlob(prevBlob, () => updatePhotoFilterNow());
+            }, 'image/jpeg', 0.95);
         } else {
-            // Отмена (или ничего не нарисовано): originalImage/previewImg не менялись – просто возвращаем текстуру
+            dbShrinkWorkCanvases();
             if (fxTexture) fxTexture.destroy();
             fxTexture = glCanvas.texture(previewImg);
-            updatePhotoFilter();
+            updatePhotoFilterNow();
         }
         dbDirty = false;
     }
-
-    document.getElementById('btn-cancel-db').onclick = () => closeDodgeBurn(false);
     document.getElementById('btn-reset-db').onclick = () => {
         // СБРОС: возвращаем фото к состоянию на момент открытия инструмента, панель остаётся открытой
         dbLast = null;
@@ -4302,7 +4331,10 @@
     const fxCl = v => Math.max(0, Math.min(1, v));
     function fxCurveIdentity(p) { return p.length === 2 && p[0][1] === 0 && p[1][1] === 1; }
     function fxCurvesOn() { return ['m','r','g','b'].some(k => !fxCurveIdentity(fxs.curves[k])); }
+    let _lutCacheKey = '', _lutCacheData = null;
     function fxLutData() {
+        const key = JSON.stringify(fxs.curves);
+        if (_lutCacheData && _lutCacheKey === key) return _lutCacheData;
         const f = {}; ['m','r','g','b'].forEach(k => f[k] = fxSpline(fxs.curves[k]));
         const d = new Uint8Array(1024);
         for (let i = 0; i < 256; i++) {
@@ -4312,7 +4344,9 @@
             d[i*4+2] = Math.round(fxCl(f.m(fxCl(f.b(x)))) * 255);
             d[i*4+3] = 255;
         }
-        return d;
+        d._k = key;
+        _lutCacheKey = key;
+        return (_lutCacheData = d);
     }
 
     // ---------- шейдер ----------
@@ -4733,8 +4767,6 @@
     function createFxRenderer(canvas) {
         const gl = canvas._ && canvas._.gl;
         if (!gl) return null;
-        const attrs = gl.getContextAttributes();
-        const frameFormat = (attrs && attrs.alpha === false) ? gl.RGB : gl.RGBA;
         function compile(type, src) {
             const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
             if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('fx shader: ' + gl.getShaderInfoLog(sh));
@@ -4750,6 +4782,8 @@
         const quad = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+        const emptyPx = new Uint8Array(4);
         function makeTex(w, h, format, data) {
             const t = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, t);
@@ -4761,24 +4795,28 @@
             return t;
         }
         const lutTex = makeTex(256, 1, gl.RGBA, new Uint8Array(1024));
-        const stampTex = makeTex(1, 1, gl.RGBA, new Uint8Array(4));
-        const camTex = makeTex(1, 1, gl.RGBA, new Uint8Array(4));
-        const R = { frameTex: null, w: 0, h: 0 };
-        function release() { if (R.frameTex) gl.deleteTexture(R.frameTex); R.frameTex = null; }
+        const stampTex = makeTex(1, 1, gl.RGBA, emptyPx);
+        const camTex = makeTex(1, 1, gl.RGBA, emptyPx);
+        const R = {};
         function bindTex(unit, t) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); }
-        R.render = function (P, lutData, stampCv, camCv) {
+
+        R.release = function () {
+            if (R.stampKey) { bindTex(2, stampTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx); R.stampKey = null; }
+            if (R.camKey) { bindTex(3, camTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx); R.camKey = null; }
+            bindTex(0, null);
+        };
+
+        R.render = function (P, lutData, stampCv, camCv, srcTex, dstFbo) {
             const dw = gl.drawingBufferWidth, dh = gl.drawingBufferHeight;
-            if (!dw || !dh) return;
-            if (!(R.w === dw && R.h === dh && R.frameTex)) { release(); R.w = dw; R.h = dh; R.frameTex = makeTex(dw, dh, frameFormat); }
+            if (!dw || !dh || !srcTex) return;
             gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
             gl.bindBuffer(gl.ARRAY_BUFFER, quad);
             gl.enableVertexAttribArray(0);
             gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            bindTex(0, R.frameTex);
-            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
-            if (lutData && (lutData._k === undefined || R.lutKey !== lutData._k)) { bindTex(1, lutTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutData); R.lutKey = lutData._k; }
+
+            if (lutData && R.lutKey !== lutData._k) { bindTex(1, lutTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutData); R.lutKey = lutData._k; }
             bindTex(1, lutTex);
+
             if (stampCv) {
                 bindTex(2, stampTex);
                 if (stampCv._k === undefined || R.stampKey !== stampCv._k) {
@@ -4788,8 +4826,12 @@
                     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlip);
                     R.stampKey = stampCv._k;
                 }
-                gl.uniform1i(u.stamp, 2);
+            } else if (R.stampKey) {
+                bindTex(2, stampTex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx);
+                R.stampKey = null;
             }
+
             if (camCv) {
                 bindTex(3, camTex);
                 if (camCv._k === undefined || R.camKey !== camCv._k) {
@@ -4799,19 +4841,28 @@
                     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlip2);
                     R.camKey = camCv._k;
                 }
+            } else if (R.camKey) {
+                bindTex(3, camTex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx);
+                R.camKey = null;
             }
+
             if (P.mSeg > 0.5 && window.subjMask) { const M = window.subjMask; if (!R.segTex) R.segTex = gl.createTexture(); bindTex(4, R.segTex); if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; } }
+
+            bindTex(0, srcTex);
             gl.useProgram(prog);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo || null);
             gl.viewport(0, 0, dw, dh);
             gl.uniform1i(u.tex, 0); gl.uniform1i(u.lut, 1); gl.uniform1i(u.stamp, 2); gl.uniform1i(u.cam, 3); gl.uniform1i(u.seg, 4);
             gl.uniform2f(u.res, dw, dh); gl.uniform1f(u.aspect, dw / dh);
             for (const k in P) if (u[k] !== undefined && u[k] !== null && k !== 'tex' && k !== 'lut') { const v = P[k]; if (Array.isArray(v)) gl.uniform4f(u[k], v[0], v[1], v[2], v[3]); else gl.uniform1f(u[k], v); }
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
             bindTex(4, null); bindTex(3, null); bindTex(2, null); bindTex(1, null); bindTex(0, null);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, dw, dh);
         };
-        R.dispose = function () { release(); gl.deleteTexture(lutTex); gl.deleteTexture(stampTex); gl.deleteTexture(camTex); if (R.segTex) gl.deleteTexture(R.segTex); gl.deleteProgram(prog); gl.deleteBuffer(quad); };
+        R.dispose = function () { gl.deleteTexture(lutTex); gl.deleteTexture(stampTex); gl.deleteTexture(camTex); if (R.segTex) gl.deleteTexture(R.segTex); gl.deleteProgram(prog); gl.deleteBuffer(quad); };
         return R;
     }
 
@@ -4845,7 +4896,7 @@
             mShow: (fxMaskShow && canvas === glCanvas) ? 1 : 0
         };
     }
-    function fxPost(canvas) {
+    function fxPost(canvas, srcTex, dstFbo) {
         if (!fxActive()) return;
         let r = canvas._fxRenderer;
         if (r === undefined) {
@@ -4853,8 +4904,13 @@
             canvas._fxRenderer = r;
         }
         if (!r) return;
-        try { r.render(fxParams(canvas), fxCurvesOn() ? fxLutData() : null, fxs.dsOn ? fxOverlay('stamp', fxStampCanvas, JSON.stringify([fxs.dsDate, fxs.dsFmt, fxs.dsPos, fxs.dsSize]), canvas.width, canvas.height) : null, fxs.camOn ? fxOverlay('cam', fxCamCanvas, JSON.stringify([fxs.dsDate, fxs.camMode, fxs.camBat, fxs.camDate, fxs.camFrm, fxs.camSize]), canvas.width, canvas.height) : null); } catch (e) { console.warn('FX failed:', e); }
-        if (canvas !== glCanvas) { try { r.dispose(); } catch (e) {} canvas._fxRenderer = null; }
+        const lut = fxCurvesOn() ? fxLutData() : null;
+        const st = fxs.dsOn ? fxOverlay('stamp', fxStampCanvas, JSON.stringify([fxs.dsDate, fxs.dsFmt, fxs.dsPos, fxs.dsSize]), canvas.width, canvas.height) : null;
+        const cm = fxs.camOn ? fxOverlay('cam', fxCamCanvas, JSON.stringify([fxs.dsDate, fxs.camMode, fxs.camBat, fxs.camDate, fxs.camFrm, fxs.camSize]), canvas.width, canvas.height) : null;
+        try {
+            if (srcTex) r.render(fxParams(canvas), lut, st, cm, srcTex, dstFbo);
+            else runStandalonePass(canvas, (s, d) => r.render(fxParams(canvas), lut, st, cm, s, d));
+        } catch (e) { console.warn('FX failed:', e); }
     }
 
     // ---------- интенсивность пресета ----------
@@ -4876,7 +4932,6 @@
     const _fxApplyOrig = applyFiltersToCanvas;
     applyFiltersToCanvas = function (targetCanvas, texture, settingsToApply, baseSettings) {
         _fxApplyOrig(targetCanvas, texture, settingsToApply, fxScalePreset(baseSettings));
-        fxPost(targetCanvas);
     };
 
     // ---------- панель новых инструментов ----------
@@ -5156,9 +5211,12 @@
     function histBusy() { return !fxTexture || cropperInstance || isDBActive; }
     undoBtn.onclick = () => { histCommit(); if (histBusy() || !undoStack.length) return; redoStack.push(fxSnap()); histRestore(undoStack.pop()); histBtns(); };
     redoBtn.onclick = () => { if (histBusy() || !redoStack.length) return; undoStack.push(fxSnap()); histRestore(redoStack.pop()); histBtns(); };
+    let _histTimer = 0;
     ['pointerup', 'change', 'click'].forEach(ev => document.addEventListener(ev, e => {
-        if (e.target && e.target.closest && e.target.closest('#btn-undo,#btn-redo')) return;
-        setTimeout(histCommit, 60);
+        if (!fxTexture || isHolding) return;
+        if (e.target && e.target.closest && e.target.closest('#btn-undo,#btn-redo,#photo-container')) return;
+        clearTimeout(_histTimer);
+        _histTimer = setTimeout(histCommit, 80);
     }, true));
     upload.addEventListener('change', () => setTimeout(histReset, 0));
     const _fxResetEditor = resetEditor;
