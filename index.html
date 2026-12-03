@@ -8,7 +8,11 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <meta name="apple-mobile-web-app-title" content="Photo Editor">
-    <link rel="manifest" href="./manifest.webmanifest">
+    <script>
+        if (!/iPhone|iPad|iPod/i.test(navigator.userAgent) && !(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+            var _ml = document.createElement('link'); _ml.rel = 'manifest'; _ml.href = './manifest.webmanifest'; document.head.appendChild(_ml);
+        }
+    </script>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <script>window.Telegram=window.Telegram||{};window.Telegram.WebApp=window.Telegram.WebApp||{expand(){},ready(){},initData:''};</script>
     <script src="https://evanw.github.io/glfx.js/glfx.js"></script>
@@ -533,86 +537,166 @@
     const urlParams = new URLSearchParams(window.location.search);
     const API = 'https://photo-render-bot.duckdns.org';
     let isPremium = false;
-    let offlinePassToken = '';
     window.__fromInstallLink = false;
 
-    (function restoreOfflinePremium() {
-        try {
-            const sp = new URLSearchParams(window.location.search);
-            const hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
-            const isStandaloneMode = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    (function initAutoPremiumSync() {
+        const AUTH_KEY = 'pe_auth_v2';
+        const AUTH_CACHE_URL = new URL('./__pe_auth__.json', window.location.href).href;
+        let _booted = false;
+        let _expTimer = 0;
 
-            if (sp.get('install') === '1' || hp.get('install') === '1') {
-                window.__fromInstallLink = true;
-            }
-            const raw = sp.get('ot') || hp.get('ot') || '';
-            if (raw) {
-                const parts = raw.split('.');
-                const expMs = parts.length >= 2 ? parseInt(parts[1], 10) * 1000 : 0;
-                if (expMs > Date.now()) {
-                    localStorage.setItem('pe_offline_auth', JSON.stringify({ premium: true, exp: expMs, token: raw }));
-                }
-            }
+        function readStoredAuth() {
+            try { return JSON.parse(localStorage.getItem(AUTH_KEY) || 'null') || {}; } catch (_) { return {}; }
+        }
 
-            // В браузере при установке оставляем параметры в URL, чтобы ярлык «На экран Домой» на iOS унаследовал токен Premium
-            if (isStandaloneMode || !window.__fromInstallLink) {
-                if (raw || sp.has('install') || hp.has('install')) {
-                    sp.delete('ot');
-                    sp.delete('install');
-                    const qs = sp.toString();
-                    history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : ''));
-                }
+        function writeStoredAuth(obj) {
+            try { localStorage.setItem(AUTH_KEY, JSON.stringify(obj)); } catch (_) {}
+            if ('caches' in window) {
+                caches.open('pe-shell-v4').then(c => c.put(AUTH_CACHE_URL, new Response(JSON.stringify(obj), {
+                    headers: { 'Content-Type': 'application/json' }
+                }))).catch(() => {});
             }
+        }
 
-            const saved = JSON.parse(localStorage.getItem('pe_offline_auth') || 'null');
-            if (saved) {
-                offlinePassToken = saved.token || '';
-                if (saved.premium && saved.exp > Date.now()) isPremium = true;
-                else if (saved.exp && saved.exp <= Date.now()) localStorage.removeItem('pe_offline_auth');
-            }
-        } catch (e) {}
-    })();
-
-    (async () => {
-        try {
-            const saved = JSON.parse(localStorage.getItem('pe_offline_auth') || 'null');
-            if (!tg.initData) {
-                if (saved && saved.token && navigator.onLine) {
-                    const vr = await fetch(API + '/api/verify_offline_token', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ token: saved.token })
-                    });
-                    if (vr.ok) {
-                        const vd = await vr.json();
-                        isPremium = !!vd.premium;
-                        if (!isPremium) localStorage.removeItem('pe_offline_auth');
-                        updateLockState();
-                        const active = document.querySelector('.nav-item.active');
-                        if (active) active.click();
-                    }
-                }
-                return;
-            }
-            const r = await fetch(API + '/api/status', {
-                method: 'POST',
-                headers: { 'Authorization': 'tma ' + tg.initData }
-            });
-            if (!r.ok) return;
-            const data = await r.json();
-            offlinePassToken = data.offline_token || offlinePassToken;
-            if (data.premium) {
-                const expMs = data.premium_until ? data.premium_until * 1000 : (Date.now() + 7 * 86400 * 1000);
-                try { localStorage.setItem('pe_offline_auth', JSON.stringify({ premium: true, exp: expMs, token: offlinePassToken })); } catch (_) {}
-            } else {
-                try { localStorage.removeItem('pe_offline_auth'); } catch (_) {}
-            }
-            if (data.premium === isPremium) return;
-            isPremium = data.premium;
-            updateLockState();
+        function refreshPremiumUI() {
+            if (!_booted) return;
+            if (typeof updateLockState === 'function') updateLockState();
             const active = document.querySelector('.nav-item.active');
-            if (active) active.click();
-        } catch (e) {}
+            const tab = active ? active.getAttribute('data-tab') : 'presets';
+            if (tab === 'tools' && typeof renderTools === 'function') renderTools();
+            else if (tab === 'fx' && typeof renderFx === 'function') renderFx();
+            else if (typeof renderPresets === 'function') renderPresets(typeof currentTab !== 'undefined' ? currentTab : 'presets');
+            if (typeof window.__refreshOfflineStatusLine === 'function') window.__refreshOfflineStatusLine();
+        }
+
+        function scheduleExpiryWatch(expMs) {
+            if (_expTimer) { clearTimeout(_expTimer); _expTimer = 0; }
+            if (!expMs || expMs <= Date.now()) return;
+            // setTimeout ограничен ~24.8 днями (2^31-1 мс), поэтому ставим безопасный шаг
+            const delay = Math.min(expMs - Date.now() + 100, 2147483000);
+            _expTimer = setTimeout(enforcePremiumExpiry, delay);
+        }
+
+        // Проверяет срок действия подписки (работает в том числе полностью без интернета)
+        function enforcePremiumExpiry() {
+            const auth = readStoredAuth();
+            const now = Date.now();
+            const valid = Boolean(auth.premium && auth.exp && auth.exp > now);
+
+            if (auth.premium && !valid) {
+                auth.premium = false;
+                auth.p = '';
+                writeStoredAuth(auth);
+            }
+            if (valid) scheduleExpiryWatch(auth.exp);
+
+            if (isPremium !== valid) {
+                isPremium = valid;
+                refreshPremiumUI();
+            }
+            return valid;
+        }
+        window.__enforcePremiumExpiry = enforcePremiumExpiry;
+
+        // 1. Мгновенное чтение при старте (0 мс, работает в полном авиарежиме)
+        const sp = new URLSearchParams(window.location.search);
+        const hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+        if (sp.get('install') === '1' || hp.get('install') === '1') {
+            window.__fromInstallLink = true;
+        }
+
+        const auth = readStoredAuth();
+        const urlU = sp.get('u') || hp.get('u') || '';
+        const urlP = sp.get('p') || hp.get('p') || '';
+        let changed = false;
+
+        if (urlU && /^\d+\.[0-9a-f]{12,64}$/i.test(urlU)) {
+            if (auth.u !== urlU) { auth.u = urlU; changed = true; }
+        }
+        if (urlP && /^\d+\.[0-9a-f]{12,64}$/i.test(urlP)) {
+            const expSec = parseInt(urlP.split('.')[0], 10);
+            const expMs = expSec * 1000;
+            if (expMs > Date.now()) {
+                auth.premium = true;
+                auth.exp = expMs;
+                auth.p = urlP;
+                changed = true;
+            }
+        }
+        if (changed) writeStoredAuth(auth);
+        enforcePremiumExpiry();
+
+        // Сборка персональной ссылки установки (без видимых ключей — только стандартные URL-параметры)
+        window.__peGetAuth = readStoredAuth;
+        window.__peBuildInstallUrl = function () {
+            const a = readStoredAuth();
+            const base = window.location.origin + window.location.pathname;
+            const p = new URLSearchParams();
+            const curLang = new URLSearchParams(window.location.search).get('lang');
+            if (curLang) p.set('lang', curLang);
+            p.set('install', '1');
+            if (a.u) p.set('u', a.u);
+            if (a.premium && a.p && a.exp > Date.now()) p.set('p', a.p);
+            return base + '?' + p.toString();
+        };
+
+        // 2. Фоновая синхронизация с сервером (подключает/продлевает/отключает Premium автоматически)
+        async function syncWithServer() {
+            try {
+                let cur = readStoredAuth();
+                if (!cur.u && 'caches' in window) {
+                    try {
+                        const c = await caches.open('pe-shell-v4');
+                        const hit = await c.match(AUTH_CACHE_URL);
+                        if (hit) {
+                            const backup = await hit.json();
+                            if (backup && backup.u) { cur = backup; writeStoredAuth(cur); enforcePremiumExpiry(); }
+                        }
+                    } catch (_) {}
+                }
+
+                let authHeader = '';
+                if (tg && tg.initData) authHeader = 'tma ' + tg.initData;
+                else if (cur.u) authHeader = 'usr ' + cur.u;
+                if (!authHeader || !navigator.onLine) return;
+
+                const r = await fetch(API + '/api/status', {
+                    method: 'POST',
+                    headers: { 'Authorization': authHeader }
+                });
+                if (!r.ok) return;
+                const data = await r.json();
+
+                const next = {
+                    u: data.u || cur.u || '',
+                    premium: Boolean(data.premium),
+                    exp: data.premium_until ? (data.premium_until * 1000) : 0,
+                    p: data.p || ''
+                };
+                writeStoredAuth(next);
+                enforcePremiumExpiry();
+                if (typeof window.__refreshOfflineStatusLine === 'function') window.__refreshOfflineStatusLine();
+            } catch (_) {
+                enforcePremiumExpiry();
+            }
+        }
+
+        window.__peReadyPromise = syncWithServer();
+
+        requestAnimationFrame(() => {
+            _booted = true;
+            enforcePremiumExpiry();
+        });
+
+        setInterval(enforcePremiumExpiry, 15000);
+        window.addEventListener('online', syncWithServer);
+        window.addEventListener('pageshow', () => { enforcePremiumExpiry(); syncWithServer(); });
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                enforcePremiumExpiry();
+                syncWithServer();
+            }
+        });
     })();
     const upload = document.getElementById('upload');
     const previewImg = document.getElementById('photo-preview');
@@ -4921,6 +5005,7 @@
     });
 
     btnSave.addEventListener('click', () => {
+        if (window.__enforcePremiumExpiry) window.__enforcePremiumExpiry();
         syncPaidBrushSettings();
         updateLockState();
         if (hasLockedActive) {
@@ -8263,11 +8348,6 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             return /Telegram|Instagram|FBAN|FBAV|Line\/|wv\)/i.test(ua);
         };
 
-        if (isIos() && (window.__fromInstallLink || offlinePassToken)) {
-            const mf = document.querySelector('link[rel="manifest"]');
-            if (mf) mf.remove();
-        }
-
         function drawAppIcon(size) {
             const ic = document.createElement('canvas');
             ic.width = ic.height = size;
@@ -8340,12 +8420,24 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         document.head.appendChild(st);
 
         function buildInstallUrl() {
-            const base = location.origin + location.pathname;
-            const p = new URLSearchParams();
-            p.set('install', '1');
-            if (offlinePassToken) p.set('ot', offlinePassToken);
-            return base + '?' + p.toString();
+            if (typeof window.__peBuildInstallUrl === 'function') return window.__peBuildInstallUrl();
+            return window.location.origin + window.location.pathname + '?install=1';
         }
+
+        window.__refreshOfflineStatusLine = function () {
+            const badge = document.getElementById('off-prem-state');
+            if (!badge || typeof window.__peGetAuth !== 'function') return;
+            const a = window.__peGetAuth();
+            if (isPremium && a.exp > Date.now()) {
+                const d = new Date(a.exp);
+                const ds = String(d.getDate()).padStart(2, '0') + '.' + String(d.getMonth() + 1).padStart(2, '0') + '.' + d.getFullYear();
+                badge.textContent = '👑 ' + tr('Premium активен до') + ' ' + ds;
+                badge.style.color = '#30d158';
+            } else {
+                badge.textContent = '🆓 ' + tr('Бесплатная версия');
+                badge.style.color = '#8e8e93';
+            }
+        };
 
         async function copyInstallLink(customMsg) {
             const url = buildInstallUrl();
@@ -8422,6 +8514,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
             <div class="off-head" id="off-drag-head"><i></i><button class="off-close" id="off-x">✕</button></div>
             <div style="font-size:16px;font-weight:700;color:#fff">${tr('Работа без интернета')}</div>
             <div class="off-sub" id="off-main-sub">${tr('Два коротких шага для работы в самолёте или без сети.')}</div>
+            <div id="off-prem-state" style="font-size:12px;font-weight:600;margin-top:5px;color:#8e8e93"></div>
 
             <div id="off-cards">
                 <div class="off-card" id="off-pwa-card">
@@ -8494,6 +8587,7 @@ WebGL не поддерживается вашим браузером|WebGL isn'
         }
 
         async function refreshOfflineUI() {
+            if (window.__refreshOfflineStatusLine) window.__refreshOfflineStatusLine();
             updateNavDot();
             const standalone = isStandalone();
             const inTg = isInTelegram();
