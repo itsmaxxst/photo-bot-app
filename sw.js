@@ -130,7 +130,7 @@ self.addEventListener('fetch', event => {
                 }
                 return fresh;
             } catch (_) {
-                return (await shell.match('./index.html')) || (await shell.match('./')) || Response.error();
+               return (await shell.match('./index.html', { ignoreSearch: true })) || (await shell.match('./', { ignoreSearch: true })) || Response.error();
             }
         })());
         return;
