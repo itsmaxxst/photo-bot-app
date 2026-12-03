@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'pe-shell-v2';
+const SHELL_CACHE = 'pe-shell-v4';
 const AI_CACHE = 'pe-ai-v1';
 
 const SHELL_URLS = [
