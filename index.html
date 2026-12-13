@@ -2119,6 +2119,17 @@
             return _vWorker;
         }
 
+        function callVisionWorker(payload, transfers, timeoutMs) {
+            const w = getVisionWorker();
+            if (!w) return Promise.reject(new Error('no worker'));
+            return new Promise((resolve, reject) => {
+                const id = ++_vMsgId;
+                const tm = setTimeout(() => { _vCallbacks.delete(id); reject(new Error('timeout')); }, timeoutMs);
+                _vCallbacks.set(id, { resolve, reject, tm });
+                w.postMessage({ ...payload, id }, transfers || []);
+            });
+        }
+
         window.warmOfflineAiModels = async function () {
             try {
                 await callVisionWorker({ type: 'warmup' }, [], 180000);
@@ -3924,6 +3935,17 @@ window.refreshSubjectLook = refreshSubjectLook;
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 
+        function make1x1(fmt, bytes) {
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, fmt, 1, 1, 0, fmt, gl.UNSIGNED_BYTE, bytes);
+            return t;
+        }
+
         const meanTex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, meanTex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -3935,6 +3957,10 @@ window.refreshSubjectLook = refreshSubjectLook;
         gl.bindFramebuffer(gl.FRAMEBUFFER, meanFbo);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, meanTex, 0);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        // Валидные 1x1 заглушки гарантируют, что sampler2D юниты 2 и 3 никогда не указывают на null
+        const dummyRgba = make1x1(gl.RGBA, new Uint8Array(4));
+        const dummyLa = make1x1(gl.LUMINANCE_ALPHA, new Uint8Array(2));
 
         const R = { segTex: null, depthTex: null, segId: 0, depthId: 0 };
         function bindTex(unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
@@ -3982,16 +4008,18 @@ window.refreshSubjectLook = refreshSubjectLook;
                 if (!R.segTex) R.segTex = gl.createTexture();
                 bindTex(2, R.segTex);
                 if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; }
-                gl.uniform1i(progMain.u.uSeg, 2);
 
                 if (!R.depthTex) R.depthTex = gl.createTexture();
                 bindTex(3, R.depthTex);
                 if (R.depthId !== M.id) { window.uploadSubjDepth(gl, R.depthTex, M); R.depthId = M.id; }
-                gl.uniform1i(progMain.u.uDepth16, 3);
                 gl.uniform2f(progMain.u.uSegRes, M.w, M.h);
             } else {
+                bindTex(2, dummyRgba);
+                bindTex(3, dummyLa);
                 gl.uniform2f(progMain.u.uSegRes, 1, 1);
             }
+            gl.uniform1i(progMain.u.uSeg, 2);
+            gl.uniform1i(progMain.u.uDepth16, 3);
             gl.uniform1f(progMain.u.uSegOn, on ? 1 : 0);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -4004,6 +4032,7 @@ window.refreshSubjectLook = refreshSubjectLook;
         };
         R.dispose = function () {
             R.release();
+            gl.deleteTexture(dummyRgba); gl.deleteTexture(dummyLa);
             gl.deleteTexture(meanTex); gl.deleteFramebuffer(meanFbo);
             gl.deleteProgram(progMean.p); gl.deleteProgram(progMain.p); gl.deleteBuffer(quad);
         };
@@ -5859,14 +5888,6 @@ window.refreshSubjectLook = refreshSubjectLook;
                 col = mix(vec3(lum(col)), col, 1.0 + mSat * m);
                 col.r *= 1.0 + mTemp * 0.25 * m; col.b *= 1.0 - mTemp * 0.25 * m;
                 if (mShow > 0.5) col = mix(col, vec3(1.0, 0.1, 0.1), m * 0.45);
-            }  // person + a little of the first plan
-                else if (mType < 1.5) m = smoothstep(-f * 0.5, f * 0.5, p.y);
-                else m = 1.0 - smoothstep(max(1.0 - f, 0.0), 1.0, length(p) / max(mSize, 0.02));
-                if (mInv > 0.5) m = 1.0 - m;
-                col *= exp2(mExp * 1.5 * m);
-                col = mix(vec3(lum(col)), col, 1.0 + mSat * m);
-                col.r *= 1.0 + mTemp * 0.25 * m; col.b *= 1.0 - mTemp * 0.25 * m;
-                if (mShow > 0.5) col = mix(col, vec3(1.0, 0.1, 0.1), m * 0.45);
             }
             if (htAmt > 0.0) {
                 float cell = scl * (5.0 + htSize * 18.0);
@@ -6102,12 +6123,14 @@ window.refreshSubjectLook = refreshSubjectLook;
         const lutTex = makeTex(256, 1, gl.RGBA, new Uint8Array(1024));
         const stampTex = makeTex(1, 1, gl.RGBA, emptyPx);
         const camTex = makeTex(1, 1, gl.RGBA, emptyPx);
+        const segDummy = makeTex(1, 1, gl.RGBA, emptyPx);
         const R = {};
         function bindTex(unit, t) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); }
 
         R.release = function () {
             if (R.stampKey) { bindTex(2, stampTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx); R.stampKey = null; }
             if (R.camKey) { bindTex(3, camTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx); R.camKey = null; }
+            if (R.segTex) { gl.deleteTexture(R.segTex); R.segTex = null; R.segId = 0; }
             bindTex(0, null);
         };
 
@@ -6122,8 +6145,8 @@ window.refreshSubjectLook = refreshSubjectLook;
             if (lutData && R.lutKey !== lutData._k) { bindTex(1, lutTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutData); R.lutKey = lutData._k; }
             bindTex(1, lutTex);
 
+            bindTex(2, stampTex);
             if (stampCv) {
-                bindTex(2, stampTex);
                 if (stampCv._k === undefined || R.stampKey !== stampCv._k) {
                     const prevFlip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
                     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
@@ -6132,13 +6155,12 @@ window.refreshSubjectLook = refreshSubjectLook;
                     R.stampKey = stampCv._k;
                 }
             } else if (R.stampKey) {
-                bindTex(2, stampTex);
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx);
                 R.stampKey = null;
             }
 
+            bindTex(3, camTex);
             if (camCv) {
-                bindTex(3, camTex);
                 if (camCv._k === undefined || R.camKey !== camCv._k) {
                     const prevFlip2 = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
                     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
@@ -6147,25 +6169,30 @@ window.refreshSubjectLook = refreshSubjectLook;
                     R.camKey = camCv._k;
                 }
             } else if (R.camKey) {
-                bindTex(3, camTex);
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyPx);
                 R.camKey = null;
             }
 
-           if (P.mSeg > 0.5 && window.subjMask) {
+            if (P.mSeg > 0.5 && window.subjMask) {
                 const M = window.subjMask;
                 if (!R.segTex) R.segTex = gl.createTexture();
                 bindTex(4, R.segTex);
                 if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; }
+            } else {
+                bindTex(4, segDummy);
             }
 
             bindTex(0, srcTex);
             gl.useProgram(prog);
             gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo || null);
             gl.viewport(0, 0, dw, dh);
-            gl.uniform1i(u.tex, 0); gl.uniform1i(u.lut, 1); gl.uniform1i(u.stamp, 2); gl.uniform1i(u.cam, 3);
+            gl.uniform1i(u.tex, 0);
+            gl.uniform1i(u.lut, 1);
+            gl.uniform1i(u.stamp, 2);
+            gl.uniform1i(u.cam, 3);
             if (u.uMaskSeg) gl.uniform1i(u.uMaskSeg, 4);
-            gl.uniform2f(u.res, dw, dh); gl.uniform1f(u.aspect, dw / dh);
+            gl.uniform2f(u.res, dw, dh);
+            gl.uniform1f(u.aspect, dw / dh);
             if (u.segRes) gl.uniform2f(u.segRes, (P.mSeg > 0.5 && window.subjMask) ? window.subjMask.w : 1, (P.mSeg > 0.5 && window.subjMask) ? window.subjMask.h : 1);
             for (const k in P) if (u[k] !== undefined && u[k] !== null && k !== 'tex' && k !== 'lut') { const v = P[k]; if (Array.isArray(v)) gl.uniform4f(u[k], v[0], v[1], v[2], v[3]); else gl.uniform1f(u[k], v); }
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -6174,7 +6201,11 @@ window.refreshSubjectLook = refreshSubjectLook;
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, dw, dh);
         };
-        R.dispose = function () { gl.deleteTexture(lutTex); gl.deleteTexture(stampTex); gl.deleteTexture(camTex); if (R.segTex) gl.deleteTexture(R.segTex); gl.deleteProgram(prog); gl.deleteBuffer(quad); };
+        R.dispose = function () {
+            gl.deleteTexture(lutTex); gl.deleteTexture(stampTex); gl.deleteTexture(camTex); gl.deleteTexture(segDummy);
+            if (R.segTex) gl.deleteTexture(R.segTex);
+            gl.deleteProgram(prog); gl.deleteBuffer(quad);
+        };
         return R;
     }
 
