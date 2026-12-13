@@ -5623,7 +5623,7 @@ window.refreshSubjectLook = refreshSubjectLook;
 
     // ---------- шейдер ----------
     const FX_FS = `
-        uniform sampler2D tex; uniform sampler2D lut; uniform sampler2D stamp; uniform sampler2D cam; uniform sampler2D seg; uniform vec2 res, segRes; uniform float useStamp, stR, stG, stB;
+        uniform sampler2D tex; uniform sampler2D lut; uniform sampler2D stamp; uniform sampler2D cam; uniform sampler2D uMaskSeg; uniform vec2 res, segRes; uniform float useStamp, stR, stG, stB;
         uniform float aspect, seed, ca, dist, useLut, shH, shS, hiH, hiS, bal, gAmt, gSize, gRough, gShadow,
             lkAmt, lkHue, lkPos, dust, scr, mType, mX, mY, mSize, mAng, mFeather, mInv, mExp, mSat, mTemp, mShow, mSeg;
         uniform vec4 U1, U2, U3, U4, U5, U6, U7, U8, U9, U10, U11, U12, U13, U14, U15, U16;
@@ -5831,13 +5831,23 @@ window.refreshSubjectLook = refreshSubjectLook;
                 } else if (mType < 2.5) {
                     m = 1.0 - smoothstep(max(1.0 - f, 0.0), 1.0, length(p) / max(mSize, 0.02));
                 } else if (mSeg > 0.5) {
-                    vec2 sp = uv * segRes - 0.5, si = floor(sp), sf = sp - si, spx = 1.0 / max(segRes, vec2(1.0)), sp0 = (si + 0.5) * spx;
-                    vec4 s00 = texture2D(seg, sp0), s10 = texture2D(seg, sp0 + vec2(spx.x, 0.0)), s01 = texture2D(seg, sp0 + vec2(0.0, spx.y)), s11 = texture2D(seg, sp0 + spx);
+                    vec2 sp = uv * segRes - 0.5, si = floor(sp), sf = sp - si;
+                    vec2 spx = 1.0 / max(segRes, vec2(1.0)), sp0 = (si + 0.5) * spx;
+                    vec4 s00 = texture2D(uMaskSeg, sp0);
+                    vec4 s10 = texture2D(uMaskSeg, sp0 + vec2(spx.x, 0.0));
+                    vec4 s01 = texture2D(uMaskSeg, sp0 + vec2(0.0, spx.y));
+                    vec4 s11 = texture2D(uMaskSeg, sp0 + spx);
                     vec4 sg = mix(mix(s00, s10, sf.x), mix(s01, s11, sf.x), sf.y);
                     if (max(max(s00.r, s10.r), max(s01.r, s11.r)) - min(min(s00.r, s10.r), min(s01.r, s11.r)) >= 0.02) {
                         vec3 r0 = texture2D(tex, uv).rgb;
-                        vec3 d00 = texture2D(tex, sp0).rgb - r0, d10 = texture2D(tex, sp0 + vec2(spx.x, 0.0)).rgb - r0, d01 = texture2D(tex, sp0 + vec2(0.0, spx.y)).rgb - r0, d11 = texture2D(tex, sp0 + spx).rgb - r0;
-                        float w00 = (1.0 - sf.x) * (1.0 - sf.y) * exp(-dot(d00, d00) * 30.0), w10 = sf.x * (1.0 - sf.y) * exp(-dot(d10, d10) * 30.0), w01 = (1.0 - sf.x) * sf.y * exp(-dot(d01, d01) * 30.0), w11 = sf.x * sf.y * exp(-dot(d11, d11) * 30.0);
+                        vec3 d00 = texture2D(tex, sp0).rgb - r0;
+                        vec3 d10 = texture2D(tex, sp0 + vec2(spx.x, 0.0)).rgb - r0;
+                        vec3 d01 = texture2D(tex, sp0 + vec2(0.0, spx.y)).rgb - r0;
+                        vec3 d11 = texture2D(tex, sp0 + spx).rgb - r0;
+                        float w00 = (1.0 - sf.x) * (1.0 - sf.y) * exp(-dot(d00, d00) * 30.0);
+                        float w10 = sf.x         * (1.0 - sf.y) * exp(-dot(d10, d10) * 30.0);
+                        float w01 = (1.0 - sf.x) * sf.y         * exp(-dot(d01, d01) * 30.0);
+                        float w11 = sf.x         * sf.y         * exp(-dot(d11, d11) * 30.0);
                         float ws = w00 + w10 + w01 + w11;
                         if (ws > 1e-4) sg = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / ws;
                     }
@@ -6011,8 +6021,8 @@ window.refreshSubjectLook = refreshSubjectLook;
                 if (hash(vec2(ci, seed + 5.0)) > 1.0 - scr * 0.35) {
                     float lx = 0.2 + 0.6 * hash(vec2(ci, 2.0));
                     float line = 1.0 - smoothstep(0.0, 0.05, abs(fract(uv.x * cols) - lx));
-                    float seg = step(0.5, hash(vec2(ci, floor(uv.y * 5.0) + seed)));
-                    col = mix(col, vec3(1.0), line * seg * 0.5);
+                    float scSeg = step(0.5, hash(vec2(ci, floor(uv.y * 5.0) + seed)));
+                    col = mix(col, vec3(1.0), line * scSeg * 0.5);
                 }
             }
             if (scanAmt > 0.0) col *= 1.0 - scanAmt * 0.35 * (0.5 + 0.5 * sin(gl_FragCoord.y * 6.2832 / (3.0 * scl)));
@@ -6057,7 +6067,7 @@ window.refreshSubjectLook = refreshSubjectLook;
             gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
         }`;
     const FX_UNI = ['tex','lut','res','segRes','aspect','seed','ca','dist','useLut','shH','shS','hiH','hiS','bal','gAmt','gSize','gRough','gShadow',
-        'lkAmt','lkHue','lkPos','dust','scr','mType','mX','mY','mSize','mAng','mFeather','mInv','mExp','mSat','mTemp','mShow','mSeg','seg','stamp','useStamp','stR','stG','stB','U1','U2','U3','U4','U5','U6','U7','U8','U9','U10','U11','U12','U13','U14','U15','U16','cam'];
+        'lkAmt','lkHue','lkPos','dust','scr','mType','mX','mY','mSize','mAng','mFeather','mInv','mExp','mSat','mTemp','mShow','mSeg','uMaskSeg','stamp','useStamp','stR','stG','stB','U1','U2','U3','U4','U5','U6','U7','U8','U9','U10','U11','U12','U13','U14','U15','U16','cam'];
 
     function createFxRenderer(canvas) {
         const gl = canvas._ && canvas._.gl;
@@ -6142,13 +6152,19 @@ window.refreshSubjectLook = refreshSubjectLook;
                 R.camKey = null;
             }
 
-            if (P.mSeg > 0.5 && window.subjMask) { const M = window.subjMask; if (!R.segTex) R.segTex = gl.createTexture(); bindTex(4, R.segTex); if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; } }
+           if (P.mSeg > 0.5 && window.subjMask) {
+                const M = window.subjMask;
+                if (!R.segTex) R.segTex = gl.createTexture();
+                bindTex(4, R.segTex);
+                if (R.segId !== M.id) { window.uploadSubjMask(gl, R.segTex, M); R.segId = M.id; }
+            }
 
             bindTex(0, srcTex);
             gl.useProgram(prog);
             gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo || null);
             gl.viewport(0, 0, dw, dh);
-            gl.uniform1i(u.tex, 0); gl.uniform1i(u.lut, 1); gl.uniform1i(u.stamp, 2); gl.uniform1i(u.cam, 3); gl.uniform1i(u.seg, 4);
+            gl.uniform1i(u.tex, 0); gl.uniform1i(u.lut, 1); gl.uniform1i(u.stamp, 2); gl.uniform1i(u.cam, 3);
+            if (u.uMaskSeg) gl.uniform1i(u.uMaskSeg, 4);
             gl.uniform2f(u.res, dw, dh); gl.uniform1f(u.aspect, dw / dh);
             if (u.segRes) gl.uniform2f(u.segRes, (P.mSeg > 0.5 && window.subjMask) ? window.subjMask.w : 1, (P.mSeg > 0.5 && window.subjMask) ? window.subjMask.h : 1);
             for (const k in P) if (u[k] !== undefined && u[k] !== null && k !== 'tex' && k !== 'lut') { const v = P[k]; if (Array.isArray(v)) gl.uniform4f(u[k], v[0], v[1], v[2], v[3]); else gl.uniform1f(u[k], v); }
@@ -6189,10 +6205,10 @@ window.refreshSubjectLook = refreshSubjectLook;
             lkAmt: s.lkAmt / 100, lkHue: s.lkHue / 360, lkPos: s.lkPos / 100, dust: s.dust / 100, scr: s.scr / 100,
             mType: s.mType, mX: s.mX / 100, mY: 1 - s.mY / 100, mSize: s.mSize / 100, mAng: s.mAng * Math.PI / 180,
             mFeather: s.mFeather / 100, mInv: s.mInv,
-            mExp: (s.mType >= 3 && (s.mNoSubj || !window.subjMask)) ? 0 : s.mExp / 100,
-            mSat: (s.mType >= 3 && (s.mNoSubj || !window.subjMask)) ? 0 : s.mSat / 100,
-            mTemp: (s.mType >= 3 && (s.mNoSubj || !window.subjMask)) ? 0 : s.mTemp / 100,
-            mSeg: (s.mType >= 3 && !s.mNoSubj && window.subjMask) ? 1 : 0,
+            mExp: (s.mType >= 3 && (!window.subjMask || (s.mAuto && s.mNoSubj))) ? 0 : s.mExp / 100,
+            mSat: (s.mType >= 3 && (!window.subjMask || (s.mAuto && s.mNoSubj))) ? 0 : s.mSat / 100,
+            mTemp: (s.mType >= 3 && (!window.subjMask || (s.mAuto && s.mNoSubj))) ? 0 : s.mTemp / 100,
+            mSeg: (s.mType >= 3 && window.subjMask && !(s.mAuto && s.mNoSubj)) ? 1 : 0,
             mShow: (fxMaskShow && canvas === glCanvas) ? 1 : 0
         };
     }
@@ -6314,6 +6330,7 @@ window.refreshSubjectLook = refreshSubjectLook;
                 delete fxs.mAuto;
                 fxs.mNoSubj = 0;
                 fxs.mSegOn = t >= 3 ? 1 : 0;
+                fxMaskShow = true;
                 fxBuild();
                 updatePhotoFilter();
             };
