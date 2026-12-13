@@ -2270,18 +2270,25 @@
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, pf); gl.pixelStorei(gl.UNPACK_ALIGNMENT, pa);
         };
 
-        window.refreshSubjectLook = refreshSubjectLook;
+window.refreshSubjectLook = refreshSubjectLook;
         function refreshSubjectLook() {      // re-aim the active auto-aimed look after a new photo / crop / face result
             try {
+                if (typeof fxId !== 'undefined' && fxId === 'mask' && typeof fxBuild === 'function') fxBuild();
                 if (!fxTexture) return;
                 const p = presetsData.find(x => x.id === activePresetId);
                 if (p && p.variants) {
-                    if (!p.variants[presetVariant].glfx.flashAuto) { if ((currentSettings.flashStrength || 0) > 0) updatePhotoFilter(); return; }
+                    const vf = p.variants[presetVariant].fx || {};
+                    if (!p.variants[presetVariant].glfx.flashAuto && !vf.mAuto) {
+                        if ((currentSettings.flashStrength || 0) > 0 || fxs.mType >= 3) updatePhotoFilter();
+                        return;
+                    }
                     presetSettings = { ...p.glfx };
-                    if (p.variants[presetVariant].fx.mAuto) presetFxScale();
+                    if (vf.mAuto && typeof presetFxScale === 'function') presetFxScale();
                     updatePhotoFilter(); return;
                 }
-                if ((currentSettings.flashStrength || 0) > 0 && !(activePresetId && userPresets.some(x => x.id === activePresetId))) { updatePhotoFilter(); return; }   // Flash tool alone
+                if (((currentSettings.flashStrength || 0) > 0 || fxs.mType >= 3) && !(activePresetId && userPresets.some(x => x.id === activePresetId))) {
+                    updatePhotoFilter(); return;
+                }
                 const u = userPresets.find(x => x.id === activePresetId);      // saved МОИ preset carrying the "auto" flag
                 if (u) {
                     if (presetSettings.flashAuto && presetSettings.flashTuning) presetSettings = autoFlash(presetSettings);
@@ -2291,16 +2298,35 @@
             } catch (e) {}
         }
         const autoFlash = g => { const s = detectSubject(true); return { ...g, flashTuning: { ...g.flashTuning, centerX: s.cx, centerY: s.cy, subjRX: s.rx, subjRY: s.ry, conf: s.conf, noSubj: s.conf < 0.15, seg: !!s.seg } }; };
-        const autoMask = f => { const s = detectSubject(true); return { ...f, mNoSubj: s.conf < 0.15 ? 1 : 0, mSegOn: s.seg ? 1 : 0, mX: Math.round(s.cx * 100), mY: Math.min(95, Math.round((1 - s.cy) * 100) + 4), mSize: Math.max(25, Math.min(70, Math.round(Math.max(s.rx * 1.1, s.ry * 0.9) * 100))) }; };
+        const autoMask = f => {
+            const s = detectSubject(true);
+            const hasFg = !!(s.seg && s.conf >= 0.15 && window.subjMask);
+            return {
+                ...f,
+                mType: hasFg ? 3 : 2,
+                mNoSubj: s.conf < 0.15 ? 1 : 0,
+                mSegOn: hasFg ? 1 : 0,
+                mX: Math.round(s.cx * 100),
+                mY: Math.min(95, Math.round((1 - s.cy) * 100) + 4),
+                mSize: Math.max(25, Math.min(70, Math.round(Math.max(s.rx * 1.1, s.ry * 0.9) * 100)))
+            };
+        };
         const maskPos = () => { const m = autoMask({}); return { mX: m.mX, mY: m.mY, mSize: m.mSize }; };
-        const aimFx = o => { if (o && o.mAuto && o.mType > 0) { const s = detectSubject(true); Object.assign(o, maskPos(), { mNoSubj: s.conf < 0.15 ? 1 : 0, mSegOn: s.seg ? 1 : 0 }); } return o; };
-        // tuning for the Flash edit tool: hotspot on the person with the real matte, darker background; no person → soft, wide, flat fill (never an oval)
+        const aimFx = o => {
+            if (o && o.mAuto && o.mType > 0) {
+                const s = detectSubject(true);
+                const hasFg = !!(s.seg && s.conf >= 0.15 && window.subjMask);
+                Object.assign(o, maskPos(), { mType: hasFg ? 3 : 2, mNoSubj: s.conf < 0.15 ? 1 : 0, mSegOn: hasFg ? 1 : 0 });
+            }
+            return o;
+        };
         const toolTuning = () => {
-            const s0 = detectSubject(true), s = _seg.status === 'pending' ? _subj : s0;       // while the model loads, use the quick estimate so the slider reacts
+            const s0 = detectSubject(true), s = _seg.status === 'pending' ? _subj : s0;
             if (s.conf >= 0.15) return { cast: 0.5, ambient: 0.4, gain: 1.6, falloff: 1.9, shoulder: 0.4, white: 2.2, contrast: 0.34, bgDark: 0.5, glow: 0.4, centerX: s.cx, centerY: s.cy, subjRX: s.rx, subjRY: s.ry, conf: s.conf, noSubj: false, seg: !!s.seg && _seg.status === 'ready' };
             return { cast: 0.5, ambient: 0.3, gain: 1.1, falloff: 0.45, shoulder: 0.4, white: 2.2, contrast: 0.3, bgDark: 0, glow: 0, centerX: 0.5, centerY: 0.5, conf: 1, noSubj: false, seg: false };
         };
-        window.subjectAim = { flash: autoFlash, maskPos, aimFx, toolTuning, warm: () => { detectSubject(); } };
+        window.hasDetectedForeground = () => Boolean(_seg.status === 'ready' && _seg.subj && _seg.subj.seg && _seg.subj.conf >= 0.15 && window.subjMask);
+        window.subjectAim = { flash: autoFlash, maskPos, aimFx, toolTuning, warm: () => { detectSubject(true); } };
         // two-mask flash look: subject (first plan) gets the flash, glare and a soft skin glow; the background mask goes darker
         // ---- FLASH PROFILES: what flash each camera really has ----
         // direct    = built-in / compact on-camera flash (hard, near the lens): strong hotspot, dark background
@@ -5486,7 +5512,9 @@
                   rows: () => [['lkAmt','Засветка',0,100],['lkHue','Цвет',0,360],['lkPos','Положение',0,100],['dust','Пыль',0,100],['scr','Царапины',0,100]] },
         mask:   { name: 'Маска', icon: FX_SVG('<circle cx="12" cy="12" r="9" stroke-dasharray="3 3"/><circle cx="12" cy="12" r="3"/>'),
                   keys: ['mType','mX','mY','mSize','mAng','mFeather','mInv','mExp','mSat','mTemp'], custom: 'mask',
-                  rows: () => fxs.mType === 2
+                  rows: () => fxs.mType >= 3
+                      ? [['mExp','Экспозиция',-100,100],['mSat','Насыщ.',-100,100],['mTemp','Темп.',-100,100]]
+                      : fxs.mType === 2
                       ? [['mX','Позиция X',0,100],['mY','Позиция Y',0,100],['mSize','Размер',5,100],['mFeather','Мягкость',0,100],['mExp','Экспозиция',-100,100],['mSat','Насыщ.',-100,100],['mTemp','Темп.',-100,100]]
                       : [['mX','Позиция X',0,100],['mY','Позиция Y',0,100],['mAng','Угол',-180,180],['mFeather','Мягкость',0,100],['mExp','Экспозиция',-100,100],['mSat','Насыщ.',-100,100],['mTemp','Темп.',-100,100]] },
         stamp:  { name: 'Дата', icon: FX_SVG('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
@@ -5797,19 +5825,30 @@
                 float cs = cos(mAng), sn = sin(mAng);
                 p = vec2(p.x * cs + p.y * sn, -p.x * sn + p.y * cs);
                 float f = max(mFeather, 0.02);
-                float m;
-                if (mSeg > 0.5) {
-                vec2 sp = uv * segRes - 0.5, si = floor(sp), sf = sp - si, spx = 1.0 / max(segRes, vec2(1.0)), sp0 = (si + 0.5) * spx;
-                vec4 s00 = texture2D(seg, sp0), s10 = texture2D(seg, sp0 + vec2(spx.x, 0.0)), s01 = texture2D(seg, sp0 + vec2(0.0, spx.y)), s11 = texture2D(seg, sp0 + spx);
-                vec4 sg = mix(mix(s00, s10, sf.x), mix(s01, s11, sf.x), sf.y);
-                if (max(max(s00.r, s10.r), max(s01.r, s11.r)) - min(min(s00.r, s10.r), min(s01.r, s11.r)) >= 0.02) {
-                    vec3 r0 = texture2D(tex, uv).rgb;
-                    vec3 d00 = texture2D(tex, sp0).rgb - r0, d10 = texture2D(tex, sp0 + vec2(spx.x, 0.0)).rgb - r0, d01 = texture2D(tex, sp0 + vec2(0.0, spx.y)).rgb - r0, d11 = texture2D(tex, sp0 + spx).rgb - r0;
-                    float w00 = (1.0 - sf.x) * (1.0 - sf.y) * exp(-dot(d00, d00) * 30.0), w10 = sf.x * (1.0 - sf.y) * exp(-dot(d10, d10) * 30.0), w01 = (1.0 - sf.x) * sf.y * exp(-dot(d01, d01) * 30.0), w11 = sf.x * sf.y * exp(-dot(d11, d11) * 30.0);
-                    float ws = w00 + w10 + w01 + w11;
-                    if (ws > 1e-4) sg = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / ws;
+                float m = 0.0;
+                if (mType < 1.5) {
+                    m = smoothstep(-f * 0.5, f * 0.5, p.y);
+                } else if (mType < 2.5) {
+                    m = 1.0 - smoothstep(max(1.0 - f, 0.0), 1.0, length(p) / max(mSize, 0.02));
+                } else if (mSeg > 0.5) {
+                    vec2 sp = uv * segRes - 0.5, si = floor(sp), sf = sp - si, spx = 1.0 / max(segRes, vec2(1.0)), sp0 = (si + 0.5) * spx;
+                    vec4 s00 = texture2D(seg, sp0), s10 = texture2D(seg, sp0 + vec2(spx.x, 0.0)), s01 = texture2D(seg, sp0 + vec2(0.0, spx.y)), s11 = texture2D(seg, sp0 + spx);
+                    vec4 sg = mix(mix(s00, s10, sf.x), mix(s01, s11, sf.x), sf.y);
+                    if (max(max(s00.r, s10.r), max(s01.r, s11.r)) - min(min(s00.r, s10.r), min(s01.r, s11.r)) >= 0.02) {
+                        vec3 r0 = texture2D(tex, uv).rgb;
+                        vec3 d00 = texture2D(tex, sp0).rgb - r0, d10 = texture2D(tex, sp0 + vec2(spx.x, 0.0)).rgb - r0, d01 = texture2D(tex, sp0 + vec2(0.0, spx.y)).rgb - r0, d11 = texture2D(tex, sp0 + spx).rgb - r0;
+                        float w00 = (1.0 - sf.x) * (1.0 - sf.y) * exp(-dot(d00, d00) * 30.0), w10 = sf.x * (1.0 - sf.y) * exp(-dot(d10, d10) * 30.0), w01 = (1.0 - sf.x) * sf.y * exp(-dot(d01, d01) * 30.0), w11 = sf.x * sf.y * exp(-dot(d11, d11) * 30.0);
+                        float ws = w00 + w10 + w01 + w11;
+                        if (ws > 1e-4) sg = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / ws;
+                    }
+                    float fg = clamp(sg.r + sg.a * 0.4 * (1.0 - sg.r), 0.0, 1.0);
+                    m = mType < 3.5 ? fg : (1.0 - fg);
                 }
-                m = sg.r + sg.a * 0.4 * (1.0 - sg.r);
+                if (mInv > 0.5) m = 1.0 - m;
+                col *= exp2(mExp * 1.5 * m);
+                col = mix(vec3(lum(col)), col, 1.0 + mSat * m);
+                col.r *= 1.0 + mTemp * 0.25 * m; col.b *= 1.0 - mTemp * 0.25 * m;
+                if (mShow > 0.5) col = mix(col, vec3(1.0, 0.1, 0.1), m * 0.45);
             }  // person + a little of the first plan
                 else if (mType < 1.5) m = smoothstep(-f * 0.5, f * 0.5, p.y);
                 else m = 1.0 - smoothstep(max(1.0 - f, 0.0), 1.0, length(p) / max(mSize, 0.02));
@@ -6149,7 +6188,11 @@
             gAmt: s.gAmt / 100, gSize: s.gSize / 100, gRough: s.gRough / 100, gShadow: s.gShadow / 100,
             lkAmt: s.lkAmt / 100, lkHue: s.lkHue / 360, lkPos: s.lkPos / 100, dust: s.dust / 100, scr: s.scr / 100,
             mType: s.mType, mX: s.mX / 100, mY: 1 - s.mY / 100, mSize: s.mSize / 100, mAng: s.mAng * Math.PI / 180,
-            mFeather: s.mFeather / 100, mInv: s.mInv, mExp: s.mNoSubj ? 0 : s.mExp / 100, mSat: s.mNoSubj ? 0 : s.mSat / 100, mTemp: s.mNoSubj ? 0 : s.mTemp / 100, mSeg: (s.mSegOn && s.mType > 0 && !s.mNoSubj && window.subjMask) ? 1 : 0,
+            mFeather: s.mFeather / 100, mInv: s.mInv,
+            mExp: (s.mType >= 3 && (s.mNoSubj || !window.subjMask)) ? 0 : s.mExp / 100,
+            mSat: (s.mType >= 3 && (s.mNoSubj || !window.subjMask)) ? 0 : s.mSat / 100,
+            mTemp: (s.mType >= 3 && (s.mNoSubj || !window.subjMask)) ? 0 : s.mTemp / 100,
+            mSeg: (s.mType >= 3 && !s.mNoSubj && window.subjMask) ? 1 : 0,
             mShow: (fxMaskShow && canvas === glCanvas) ? 1 : 0
         };
     }
@@ -6262,11 +6305,28 @@
             }
         }
         if (def.custom === 'mask') {
+            const tr = s => (typeof T === 'function' ? T(s) : s);
+            const hasFg = typeof window.hasDetectedForeground === 'function' && window.hasDetectedForeground();
+            if (!hasFg && fxs.mType >= 3) fxs.mType = 1; // если на новом фото переднего плана нет — откатываем на линейную
+
+            const setMaskType = t => {
+                fxs.mType = t;
+                delete fxs.mAuto;
+                fxs.mNoSubj = 0;
+                fxs.mSegOn = t >= 3 ? 1 : 0;
+                fxBuild();
+                updatePhotoFilter();
+            };
+
             const bar = document.createElement('div');
             bar.className = 'fx-chips';
-            fxChip(bar, 'Линейная', fxs.mType === 1, () => { fxs.mType = 1; fxBuild(); updatePhotoFilter(); });
-            fxChip(bar, 'Радиальная', fxs.mType === 2, () => { fxs.mType = 2; fxBuild(); updatePhotoFilter(); });
-            fxChip(bar, 'Инверсия', !!fxs.mInv, () => { fxs.mInv = fxs.mInv ? 0 : 1; fxBuild(); updatePhotoFilter(); });
+            fxChip(bar, tr('Линейная'), fxs.mType === 1, () => setMaskType(1));
+            fxChip(bar, tr('Радиальная'), fxs.mType === 2, () => setMaskType(2));
+            if (hasFg) {
+                fxChip(bar, tr('Передний план'), fxs.mType === 3, () => setMaskType(3));
+                fxChip(bar, tr('Задний план'), fxs.mType === 4, () => setMaskType(4));
+            }
+            fxChip(bar, tr('Инверсия'), !!fxs.mInv, () => { fxs.mInv = fxs.mInv ? 0 : 1; delete fxs.mAuto; fxBuild(); updatePhotoFilter(); });
             fxBody.appendChild(bar);
         }
         fxGrid(fxBody, def.rows());
@@ -6331,7 +6391,11 @@
     }
     function fxOpen(id) {
         fxId = id; fxBackup = JSON.stringify(fxs);
-        if (id === 'mask' && !fxs.mType) fxs.mType = 1;
+        if (id === 'mask') {
+            if (window.subjectAim && window.subjectAim.warm) window.subjectAim.warm(); // запускаем поиск переднего плана на фото
+            const hasFg = typeof window.hasDetectedForeground === 'function' && window.hasDetectedForeground();
+            if (!fxs.mType || (!hasFg && fxs.mType >= 3)) { fxs.mType = 1; fxs.mSegOn = 0; fxs.mNoSubj = 0; }
+        }
         if (id === 'stamp') fxs.dsOn = 1;
         if (id === 'bw') fxs.bwOn = 1;
         if (id === 'camcorder') fxs.camOn = 1;
@@ -6360,7 +6424,7 @@
         const d = fxDefaults(), def = FXT[fxId];
         if (def.custom === 'curves') fxs.curves = d.curves;
         else def.keys.forEach(k => { fxs[k] = d[k]; });
-        if (fxId === 'mask') fxs.mType = 1;
+        if (fxId === 'mask') { fxs.mType = 1; fxs.mSegOn = 0; fxs.mNoSubj = 0; delete fxs.mAuto; }
         fxBuild(); updatePhotoFilter(); updateLockState();
     };
     const _fxOpenTool = window.openTool;
